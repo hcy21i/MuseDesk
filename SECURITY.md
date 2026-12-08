@@ -1,0 +1,28 @@
+# 安全与隐私说明
+
+Muse Desk 是一款面向 Windows 本地的桌面工作台工具。本文件说明程序的数据存储边界、加密方式及安全漏洞反馈渠道。
+
+## 本地数据与隐私边界
+
+- **本地目录隔离**：所有账号清单、代理配置、浏览器独立配置文件（WebView2 / Chrome / Edge）、环境变量归档、本地 Skill 与额度记录均保存在程序同级的 `MuseDeskData/` 目录中，**不会向开发者或任何第三方服务上传个人数据**。
+- **Git 仓库与发布包隔离**：`.gitignore` 已屏蔽 `MuseDeskData/`、`*.musedesk`、`context.md`、构建目录与缓存目录；[Releases](https://github.com/hcy21i/MuseDesk/releases) 分发的便携包仅包含应用运行环境，不包含任何账号、代理凭据或登录态。
+
+## 凭据与备份加密机制
+
+- **Windows DPAPI 保护**：手动添加的代理用户名与密码（`backend/store.py`），以及导出的 `.musedesk` 工作区备份文件（`backend/backup.py`），均调用 Windows 原生 `CryptProtectData`（DPAPI）加密。
+- **用户绑定特性**：加密数据与**当前 Windows 登录用户及本机凭据**强绑定，无法在其他计算机或不同 Windows 账户下直接解密读取。
+- **Clash / Mihomo 配置生命周期**：导入 Clash 订阅时，节点定义与凭据保留在原 YAML 或当前会话内存中；`SharedMihomo` 启动时在临时目录生成的配置文件会在本地监听端口就绪后立即删除（`backend/clash.py`）。
+
+## 外部网络请求范围
+
+除用户在浏览器窗口内主动访问 `muse.ai` 及登录服务外，工作台本身仅在用户显式触发时执行以下外联请求：
+
+1. **代理/出口检测**：向 `api.ipify.org` 查询出口 IP，以及验证到 `muse.ai` 的 HTTPS 连通性。
+2. **Skill 社区发现与导入**：通过 `api.github.com`、`github.com` 与 `codeload.github.com`（严格 HTTPS + 域名白名单校验，见 `backend/github_skills.py`）检索公开仓库或下载公开技能文件。本地 Skill 写入均校验标识与规范路径，防止目录穿越与 Windows 保留设备名冲突（见 `backend/skills.py`）。
+
+## 安全问题反馈
+
+由于当前仓库为私有状态，如在代码中发现潜在安全风险或凭据处理缺陷：
+
+- **切勿在 Issue、PR、评论或截图中贴出真实的代理账号密码、节点订阅链接、Cookies 或 `.musedesk` 备份文件。**
+- 请联系仓库维护者私下反馈，或在脱敏处理后通过 GitHub Issue 详细说明受影响的模块、触发条件与复现路径。

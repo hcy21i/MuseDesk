@@ -1,0 +1,45 @@
+name: 问题反馈（Bug Report）
+description: 反馈程序崩溃、界面异常、代理连接或额度解析等问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **隐私提醒**：提交前请务必移除代理用户名/密码、订阅链接、真实节点域名、Cookies 或本地路径中的个人敏感信息，切勿上传 `.musedesk` 备份文件。
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 清晰说明遇到了什么问题，以及预期行为是什么。
+      placeholder: 例如：点击「检测出口」后提示……
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 请列出可复现该问题的具体操作步骤。
+      value: |
+        1. 打开「...」页面
+        2. 点击「...」
+        3. 观察到异常现象
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: 运行环境
+      description: 请填写您的 Windows 版本、运行方式及关键环境信息。
+      value: |
+        - 系统版本：Windows 11 / Windows 10
+        - 运行方式：便携版（MuseDesk.exe v0.1.0）/ 源码运行
+        - 浏览器类型：WebView2 / Chrome / Edge
+        - Clash / Mihomo 内核（如涉及）：
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 脱敏日志或报错截图
+      description: 如有报错提示或控制台输出，请脱敏后粘贴到此处。

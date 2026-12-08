@@ -1,0 +1,24 @@
+name: 功能建议（Feature Request）
+description: 为 Muse Desk 提出新功能、体验改进或工作流优化建议
+title: "[Feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 使用场景与痛点
+      description: 描述您在多账号、代理管理、额度巡检或 Skill 使用中遇到的痛点。
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望功能或方案
+      description: 描述您希望 Muse Desk 如何解决该问题。
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: 补充说明
+      description: 其他参考截图、竞品思路或兼容性说明（请勿包含个人账号或代理凭据）。
