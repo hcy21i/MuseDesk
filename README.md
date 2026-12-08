@@ -24,6 +24,8 @@ Muse Desk 将多个 Muse 网页会话收口到同一个 Windows 桌面窗口中�
 > [!NOTE]
 > 版本变更记录请查看 [CHANGELOG.md](CHANGELOG.md)，本地加密与隐私边界说明请查看 [SECURITY.md](SECURITY.md)。
 
+Muse Desk 源码采用 [MIT 许可证](LICENSE)。第三方依赖适用各自的许可证。
+
 ---
 
 ## 快速开始
