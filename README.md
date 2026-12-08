@@ -10,10 +10,11 @@
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D4?style=flat-square&logo=windows)](https://github.com/hcy21i/MuseDesk/releases/latest)
 [![Release](https://img.shields.io/badge/Release-v0.1.0-10B981?style=flat-square)](https://github.com/hcy21i/MuseDesk/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square)](LICENSE)
 [![Stack](https://img.shields.io/badge/Stack-Python%203.12%20%7C%20React%2019%20%7C%20WebView2-1B4BE4?style=flat-square)](#项目结构)
 [![CI](https://github.com/hcy21i/MuseDesk/actions/workflows/ci.yml/badge.svg)](https://github.com/hcy21i/MuseDesk/actions/workflows/ci.yml)
 
-[快速开始](#快速开始) · [核心功能](#核心功能一览) · [快捷键](#快捷键一览) · [使用指南](#使用指南) · [安全与隐私](#安全与隐私) · [源码与打包](#源码开发测试与打包) · [常见问题](#常见问题faq)
+[界面预览](#界面预览) · [快速开始](#快速开始) · [核心功能](#核心功能一览) · [快捷键](#快捷键一览) · [使用指南](#使用指南) · [安全与隐私](#安全与隐私) · [源码与打包](#源码开发测试与打包) · [常见问题](#常见问题faq)
 
 </div>
 
@@ -25,6 +26,31 @@ Muse Desk 将多个 Muse 网页会话收口到同一个 Windows 桌面窗口中�
 > 版本变更记录请查看 [CHANGELOG.md](CHANGELOG.md)，本地加密与隐私边界说明请查看 [SECURITY.md](SECURITY.md)。
 
 Muse Desk 源码采用 [MIT 许可证](LICENSE)。第三方依赖适用各自的许可证。
+
+---
+
+## 界面预览
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/workbench-dark.png">
+        <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/workbench-light.png">
+        <img alt="Muse Desk 账号工作台" src="docs/screenshots/workbench-light.png" />
+      </picture>
+      <br />
+      <sub><strong>账号工作台</strong> · 多账号隔离、额度汇总与自动适配深浅主题</sub>
+    </td>
+    <td width="50%" align="center">
+      <img alt="Muse Desk Skill 社区" src="docs/screenshots/skills.png" />
+      <br />
+      <sub><strong>Skill 社区</strong> · 精选技能、GitHub 仓库发现与一键填入草稿</sub>
+    </td>
+  </tr>
+</table>
+
+*注：以上界面截图均使用演示数据生成，不含真实账号或代理信息；点击图片可查看原图。*
 
 ---
 
@@ -148,6 +174,8 @@ MuseDesk/
 ├── build-windows.ps1           # Windows 便携版打包脚本（前端构建 + PyInstaller + ZIP 归档）
 ├── requirements.txt            # Python 依赖清单
 ├── assets/                     # 应用图标（SVG / PNG / ICO）
+├── docs/
+│   └── screenshots/            # README 界面预览截图（演示数据生成）
 ├── scripts/
 │   └── build_icons.py          # 基于 Pillow 生成多分辨率 .ico / .png 与 favicon
 ├── backend/
