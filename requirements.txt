@@ -1,0 +1,7 @@
+pywebview>=6.0,<7
+pywin32>=310,<400
+psutil>=7,<8
+PySocks==1.7.1
+pystray==0.19.5
+Pillow>=12,<13
+PyYAML>=6.0,<7

@@ -1,0 +1,748 @@
+from contextlib import nullcontext
+import json
+from pathlib import Path
+from threading import Event, Thread
+from time import monotonic, sleep
+from urllib.parse import urlsplit
+
+from backend.browser import MUSE_URL
+from backend.clash import SharedMihomo
+from backend.proxy import proxy_port
+from backend.quota_parser import CLOSE_SETTINGS_JS, QUOTA_PROBE_JS
+from backend.window_theme import apply_form_theme, resolve_dark_mode
+
+
+IDLE_SECONDS = 30
+MAX_WARM_SESSIONS = 2
+EVICT_IDLE_SECONDS = 90
+TOP_PANEL_HEIGHT = 192
+TOP_BAR_HEIGHT = 42
+
+UNSENT_WORK_JS = r"""(() => {
+    if (!/^(?:www\.)?muse\.ai$/.test(location.hostname)) return false;
+    return [...document.querySelectorAll('textarea, [contenteditable="true"], button')].some(el => {
+        if (!el.getClientRects().length) return false;
+        if (el.tagName !== 'BUTTON') return !!(el.value ?? el.innerText ?? '').trim();
+        const label = el.getAttribute('aria-label') || el.title || '';
+        return /^(stop generating|stop response|停止生成|停止回复)$/i.test(label.trim());
+    });
+})()"""
+
+DRAFT_IN_MUSE_JS = r"""
+if (!/^(?:www\.)?muse\.ai$/.test(location.hostname)) return "waiting";
+const editors = [...document.querySelectorAll('textarea, [contenteditable="true"]')].filter((editor) => {
+  const rect = editor.getBoundingClientRect();
+  return rect.width > 0 && rect.height > 0 && !editor.disabled && !editor.readOnly && editor.getAttribute("role") !== "searchbox"
+    && !editor.closest('[role="dialog"], [aria-hidden="true"]') && getComputedStyle(editor).visibility === "visible";
+});
+if (editors.length !== 1) return "waiting";
+const editor = editors[0];
+const read = () => (editor.value ?? editor.innerText ?? "").trim();
+if (read()) return "occupied";
+editor.focus();
+if (document.activeElement !== editor) return "waiting";
+document.execCommand("insertText", false, draft);
+// Chromium can represent pasted blank lines with extra block separators in innerText.
+const words = (text) => text.trim().replace(/\s+/g, " ");
+return words(read()) === words(draft) ? "filled" : "unsupported";
+"""
+
+
+class AccountViews:
+    """Host each account in its own WebView2 environment, separate from the local UI."""
+
+    def __init__(self, window, data_dir):
+        self.window = window
+        self.data_dir = data_dir
+        self.sessions = {}
+        self.active = None
+        self.panel = None
+        self.probe_host = None
+        self.rail_collapsed = True
+        self.single_account_mode = False
+        self._main_low = None
+        self.dark = False
+        self.mihomo = SharedMihomo()
+
+    def set_theme(self, theme):
+        self.dark = resolve_dark_mode(theme)
+        if self.window is not None and getattr(self.window, "native", None) is not None:
+            def apply():
+                apply_form_theme(self.window.native, self.dark)
+                for session in self.sessions.values():
+                    for popup in session.get("popups", ()):
+                        apply_form_theme(popup, self.dark)
+
+            self._invoke(apply)
+
+    def set_rail_collapsed(self, collapsed):
+        self.rail_collapsed = bool(collapsed)
+        if self.window is not None and self.panel is not None and self.active is not None:
+            self._invoke(self._layout)
+
+    def set_single_account_mode(self, enabled):
+        def apply():
+            self.single_account_mode = enabled
+            self._suspend_background()
+        self._invoke(apply)
+
+    def _invoke(self, function):
+        from System import Action
+
+        self.window.native.Invoke(Action(function))
+
+    def _layout(self, *_):
+        from System.Windows.Forms import DockStyle
+
+        if self.panel is None:
+            return
+        form = self.window.native
+        control = form.webview
+        if self.active is None:
+            self.panel.Hide()
+            control.Dock = DockStyle.Fill
+            return
+        width, height = form.ClientSize.Width, form.ClientSize.Height
+        bar_height = TOP_BAR_HEIGHT if self.rail_collapsed else TOP_PANEL_HEIGHT
+        bar = min(height, int(bar_height * form.DeviceDpi / 96))
+        control.Dock = getattr(DockStyle, "None")
+        control.SetBounds(0, 0, width, bar)
+        self.panel.SetBounds(0, bar, width, height - bar)
+        self.panel.Show()
+        self.panel.BringToFront()
+
+    def _init_panel(self):
+        from System.Windows.Forms import Panel, Timer
+
+        if self.panel is not None:
+            return
+        form = self.window.native
+        self.panel = Panel()
+        self.panel.Hide()
+        form.Controls.Add(self.panel)
+        form.ClientSizeChanged += self._layout
+        self.timer = Timer()
+        self.timer.Interval = 10_000
+        self.timer.Tick += self._suspend_idle
+        self.timer.Start()
+
+    def _suspend_idle(self, *_):
+        return self._suspend_background()
+
+    def sleep_others(self):
+        self._invoke(lambda: self._suspend_background(force=True))
+
+    def _suspend_background(self, force=False):
+        now = monotonic()
+        threshold = now - IDLE_SECONDS
+        evict_threshold = now - EVICT_IDLE_SECONDS
+        recent = sorted(
+            ((identifier, session) for identifier, session in self.sessions.items() if identifier != self.active),
+            key=lambda item: item[1]["last_shown"], reverse=True,
+        )
+        keep = 0 if self.single_account_mode else MAX_WARM_SESSIONS - 1
+        evicted_routes = []
+        for index, (identifier, session) in enumerate(recent):
+            if session.get("quota_probe") or session["popups"] or self._has_unsent_work(session):
+                continue
+            view = session["view"]
+            core = view.CoreWebView2
+            if core is not None:
+                session["suspended"] = bool(core.IsSuspended)
+            if view.Visible:
+                continue
+            if (
+                not force
+                and session.get("route") is not None
+                and (index >= keep or session.get("hidden_at", now) <= evict_threshold)
+            ):
+                route = self._dispose_view_only(identifier)
+                if route is not None:
+                    evicted_routes.append(route)
+                continue
+            pending = session.get("suspend_task")
+            if (force or index >= keep or session["hidden_at"] <= threshold) and (
+                core is not None and not core.IsSuspended and (pending is None or pending.IsCompleted)
+            ):
+                session["suspend_task"] = core.TrySuspendAsync()
+        if evicted_routes:
+            def exit_routes(routes):
+                for route in routes:
+                    try:
+                        route.__exit__(None, None, None)
+                    except Exception:
+                        pass
+
+            Thread(target=exit_routes, args=(evicted_routes,), daemon=True).start()
+
+    @staticmethod
+    def _has_unsent_work(session):
+        task = session.get("unsent_work_check")
+        if task is None:
+            return session.get("unsent_work", False)
+        if not task.IsCompleted:
+            return True
+        session.pop("unsent_work_check", None)
+        try:
+            session["unsent_work"] = json.loads(task.Result) is not False
+        except Exception:
+            session["unsent_work"] = True
+        return session["unsent_work"]
+
+    def _dispose_view_only(self, identifier):
+        session = self.sessions.pop(identifier, None)
+        if session is None:
+            return None
+        for popup in list(session["popups"]):
+            popup.Close()
+        session["view"].Dispose()
+        return session.get("route")
+
+    def close_others(self):
+        routes = []
+
+        def dispose_all():
+            for identifier in list(self.sessions):
+                if identifier == self.active:
+                    continue
+                session = self.sessions[identifier]
+                if session.get("popups") or session.get("quota_probe"):
+                    continue
+                route = self._dispose_view_only(identifier)
+                if route is not None:
+                    routes.append(route)
+
+        self._invoke(dispose_all)
+        for route in routes:
+            route.__exit__(None, None, None)
+
+    def _set_memory_target(self, core, low):
+        from Microsoft.Web.WebView2.Core import CoreWebView2MemoryUsageTargetLevel as Level
+        from System import NotImplementedException
+        from System.Runtime.InteropServices import COMException
+
+        try:
+            core.MemoryUsageTargetLevel = Level.Low if low else Level.Normal
+        except (NotImplementedException, COMException):
+            # Older runtimes can still use the existing suspend/resume path.
+            pass
+
+    def _show(self, identifier):
+        previous = self.active
+        self.active = identifier
+        now = monotonic()
+        if previous is not None and previous != identifier:
+            session = self.sessions[previous]
+            core = session["view"].CoreWebView2
+            try:
+                session["unsent_work_check"] = core.ExecuteScriptAsync(UNSENT_WORK_JS)
+            except Exception:
+                session["unsent_work"] = True
+            session["view"].Hide()
+            session["hidden_at"] = now
+            if not session["popups"] and not session["view"].CoreWebView2.IsSuspended:
+                self._set_memory_target(session["view"].CoreWebView2, low=True)
+        self._layout()
+        self._update_main_memory_target()
+        if identifier is not None:
+            session = self.sessions[identifier]
+            session["last_shown"] = now
+            view = session["view"]
+            if view.CoreWebView2.IsSuspended:
+                view.CoreWebView2.Resume()
+            self._set_memory_target(view.CoreWebView2, low=False)
+            session["suspended"] = False
+            view.Show()
+            view.BringToFront()
+        self._suspend_idle()
+
+    def _update_main_memory_target(self, *_):
+        form = getattr(self.window, "native", None)
+        core = getattr(getattr(form, "webview", None), "CoreWebView2", None)
+        if core is not None:
+            low = self.active is not None or not form.Visible or str(form.WindowState) == "Minimized"
+            if low != self._main_low:
+                self._set_memory_target(core, low=low)
+                self._main_low = low
+
+    def _shortcut_key(self, _, event):
+        from System import Action
+        from System.Windows.Forms import Keys
+
+        if not event.Control or event.Alt or event.Shift:
+            return
+        code = int(event.KeyCode)
+        if code not in (int(Keys.B), int(Keys.K)) and not int(Keys.D1) <= code <= int(Keys.D9):
+            return
+        event.Handled = True
+        key = chr(code).lower()
+        form = self.window.native
+
+        def dispatch():
+            if key == "k":
+                form.webview.Focus()
+            form.webview.CoreWebView2.ExecuteScriptAsync(
+                f"window.dispatchEvent(new CustomEvent('musedeskshortcut', {{detail: {json.dumps(key)}}}))"
+            )
+
+        form.BeginInvoke(Action(dispatch))
+
+    def bind_main_shortcuts(self):
+        def bind():
+            form = self.window.native
+            form.webview.KeyDown += self._shortcut_key
+            form.VisibleChanged += self._update_main_memory_target
+            form.Resize += self._update_main_memory_target
+
+        self._invoke(bind)
+
+    def open(self, account, proxy, clash, verify_port=None):
+        identifier = account["id"]
+        shown = False
+
+        def show_existing():
+            nonlocal shown
+            if identifier in self.sessions:
+                self._show(identifier)
+                shown = True
+
+        self._invoke(show_existing)
+        if shown:
+            return
+
+        if proxy and proxy.get("unavailable"):
+            raise ValueError("此账号绑定的节点不可用，请重新选择。")
+        if proxy and proxy["scheme"] == "clash":
+            route = self.mihomo.port(proxy, clash)
+        else:
+            route = proxy_port(proxy, clash) if proxy else nullcontext()
+        port = route.__enter__()
+        language = account.get("language") or ""
+        state = {"route": route, "popups": [], "success": False, "suspended": False}
+        def show():
+            self.sessions[identifier] = state
+            self._show(identifier)
+
+        try:
+            if verify_port is not None:
+                verify_port(port)
+            ready = Event()
+            profile = (self.data_dir / "profiles" / identifier / "webview2").resolve()
+            profile.mkdir(parents=True, exist_ok=True)
+            self._invoke(lambda: self._create(profile, port, language, state, ready))
+            if not ready.wait(18) or not state["success"]:
+                raise ValueError("内嵌浏览器未能启动，请检查 WebView2 Runtime 或使用外部浏览器打开。")
+            self._invoke(show)
+        except BaseException:
+            def discard():
+                self.sessions.pop(identifier, None)
+                if self.active == identifier:
+                    self.active = None
+                    self._layout()
+                state["view"].Dispose()
+
+            try:
+                if "view" in state:
+                    self._invoke(discard)
+            finally:
+                route.__exit__(None, None, None)
+            raise
+
+    def _eval_js(self, get_core, script, timeout_ms=5000):
+        task = None
+
+        def kick():
+            nonlocal task
+            core = get_core()
+            if core is not None:
+                task = core.ExecuteScriptAsync(script)
+
+        self._invoke(kick)
+        if task is None:
+            return None
+        try:
+            if not task.Wait(timeout_ms):
+                return None
+            return json.loads(task.Result)
+        except Exception:
+            return None
+
+    def inspect_quota(self, account, proxy, clash, verify_port=None, cancel_event=None, timeout=35.0):
+        identifier = account["id"]
+
+        def check_cancel():
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("cancelled")
+
+        def pause(seconds):
+            if cancel_event is not None:
+                if cancel_event.wait(seconds):
+                    raise InterruptedError("cancelled")
+            else:
+                sleep(seconds)
+
+        def poll_usage(get_core, opened=None, allow_nav_retry=False):
+            started = monotonic()
+            deadline = started + timeout
+            last_url = ""
+            last_clicked = []
+            last_opened = False
+            retried_nav = False
+            while monotonic() < deadline:
+                check_cancel()
+                res = self._eval_js(get_core, QUOTA_PROBE_JS)
+                if isinstance(res, dict):
+                    last_url = res.get("url") or last_url
+                    if isinstance(res.get("clicked"), list):
+                        last_clicked = res["clicked"]
+                    if res.get("openedSettings"):
+                        last_opened = True
+                        if opened is not None:
+                            opened[0] = True
+                    if res.get("status") in {"ok", "needsLogin"}:
+                        return res
+                if (
+                    allow_nav_retry
+                    and not retried_nav
+                    and monotonic() - started >= 10.0
+                    and (not last_url or last_url.startswith(("about:", "chrome-error://", "edge-error://")))
+                ):
+                    retried_nav = True
+
+                    def retry_nav():
+                        core = get_core()
+                        if core is not None:
+                            core.Navigate(MUSE_URL)
+
+                    try:
+                        self._invoke(retry_nav)
+                    except Exception:
+                        pass
+                pause(0.45)
+            return {
+                "status": "noUsage",
+                "url": last_url,
+                "openedSettings": opened[0] if opened is not None else last_opened,
+                "clicked": last_clicked,
+            }
+
+        session = None
+
+        def claim_session():
+            nonlocal session
+            session = self.sessions.get(identifier)
+            if session is not None:
+                session["quota_probe"] = True
+
+        self._invoke(claim_session)
+        if session is not None:
+            get_core = lambda: session["view"].CoreWebView2
+            was_suspended = False
+            reset_probe = "try { delete window.__mdProbe; } catch (_) {} true;"
+            opened = [False]
+
+            def resume():
+                nonlocal was_suspended
+                core = get_core()
+                if core is not None and core.IsSuspended:
+                    was_suspended = True
+                    core.Resume()
+                    session["suspended"] = False
+                if core is not None:
+                    self._set_memory_target(core, low=False)
+
+            def restore():
+                session.pop("quota_probe", None)
+                view = session["view"]
+                core = get_core()
+                if core is not None and not view.Visible and not session["popups"]:
+                    self._set_memory_target(core, low=True)
+                    if was_suspended and not core.IsSuspended:
+                        session["suspend_task"] = core.TrySuspendAsync()
+
+            try:
+                pending = session.get("suspend_task")
+                if pending is not None and not pending.IsCompleted and not pending.Wait(5000):
+                    raise ValueError("内嵌页面仍在进入休眠，请稍后重试。")
+                check_cancel()
+                self._invoke(resume)
+                try:
+                    self._eval_js(get_core, reset_probe)
+                    return poll_usage(get_core, opened)
+                finally:
+                    self._eval_js(get_core, CLOSE_SETTINGS_JS if opened[0] else reset_probe)
+            finally:
+                self._invoke(restore)
+
+        if proxy and proxy.get("unavailable"):
+            raise ValueError("此账号绑定的节点不可用，请重新选择。")
+        if proxy and proxy["scheme"] == "clash":
+            route = self.mihomo.port(proxy, clash)
+        else:
+            route = proxy_port(proxy, clash) if proxy else nullcontext()
+        port = route.__enter__()
+        language = account.get("language") or ""
+        probe_state = {"success": False}
+        ready = Event()
+        try:
+            if verify_port is not None:
+                verify_port(port)
+            check_cancel()
+            profile = (self.data_dir / "profiles" / identifier / "webview2").resolve()
+            profile.mkdir(parents=True, exist_ok=True)
+            self._invoke(lambda: self._create_probe(profile, port, language, probe_state, ready))
+            init_deadline = monotonic() + 18.0
+            while not ready.is_set() and monotonic() < init_deadline:
+                check_cancel()
+                ready.wait(0.2)
+            if not ready.is_set() or not probe_state["success"]:
+                raise ValueError("内嵌浏览器未能启动，请检查 WebView2 Runtime 或使用外部浏览器打开。")
+            return poll_usage(
+                lambda: probe_state["view"].CoreWebView2 if probe_state.get("view") is not None else None,
+                allow_nav_retry=True,
+            )
+        finally:
+            def cleanup():
+                try:
+                    view = probe_state.get("view")
+                    if view is not None:
+                        if self.probe_host is not None:
+                            self.probe_host.Controls.Remove(view)
+                        view.Dispose()
+                except Exception:
+                    pass
+
+            try:
+                if "view" in probe_state:
+                    self._invoke(cleanup)
+            finally:
+                route.__exit__(None, None, None)
+
+    def _create_probe(self, profile, port, language, state, ready):
+        from Microsoft.Web.WebView2.WinForms import CoreWebView2CreationProperties, WebView2
+        from System.Windows.Forms import DockStyle, Panel
+
+        if self.probe_host is None:
+            host = Panel()
+            host.SetBounds(16000, 16000, 1200, 800)
+            self.window.native.Controls.Add(host)
+            host.SendToBack()
+            self.probe_host = host
+
+        view = WebView2()
+        state["view"] = view
+        props = CoreWebView2CreationProperties()
+        props.UserDataFolder = str(profile)
+        if language:
+            props.Language = language
+        props.AdditionalBrowserArguments = (
+            f"--proxy-server=http://127.0.0.1:{port} --disable-quic "
+            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"
+            if port is not None else "--no-proxy-server"
+        )
+        view.CreationProperties = props
+        view.Dock = DockStyle.Fill
+        self.probe_host.Controls.Add(view)
+
+        def initialized(_, args):
+            try:
+                if not args.IsSuccess or Path(view.CoreWebView2.Environment.UserDataFolder).resolve() != profile:
+                    return
+                core = view.CoreWebView2
+                core.Settings.AreHostObjectsAllowed = False
+                core.Settings.IsWebMessageEnabled = False
+
+                def navigate(_, nav_args):
+                    if urlsplit(str(nav_args.Uri)).scheme not in {"https", "http", "about"}:
+                        nav_args.Cancel = True
+
+                core.NavigationStarting += navigate
+                core.NewWindowRequested += lambda _, popup_args: setattr(popup_args, "Handled", True)
+                core.Navigate(MUSE_URL)
+                state["success"] = True
+            finally:
+                ready.set()
+
+        view.CoreWebView2InitializationCompleted += initialized
+        view.EnsureCoreWebView2Async(None)
+
+    def selected_text(self):
+        task = None
+
+        def capture():
+            nonlocal task
+            if self.active is not None:
+                core = self.sessions[self.active]["view"].CoreWebView2
+                task = core.ExecuteScriptAsync("window.getSelection()?.toString() || ''")
+
+        self._invoke(capture)
+        if task is None:
+            return ""
+        if not task.Wait(5000):
+            raise ValueError("读取选中文字超时，请重试。")
+        text = json.loads(task.Result)
+        return text if isinstance(text, str) else ""
+
+    def fill_skill_draft(self, identifier, text):
+        def get_core():
+            session = self.sessions.get(identifier)
+            if session is not None and self.active == identifier:
+                return session["view"].CoreWebView2
+            return None
+
+        script = f"(() => {{ const draft = {json.dumps(text)}; {DRAFT_IN_MUSE_JS}\n}})()"
+        deadline = monotonic() + 8.0
+        while monotonic() < deadline:
+            status = self._eval_js(get_core, script, timeout_ms=1500)
+            if status in {"filled", "occupied", "unsupported"}:
+                return status
+            sleep(0.3)
+        return "unavailable"
+
+    def _create(self, profile, port, language, state, ready):
+        from Microsoft.Web.WebView2.WinForms import CoreWebView2CreationProperties, WebView2
+        from System.Windows.Forms import DockStyle
+
+        self._init_panel()
+        view = WebView2()
+        state["view"] = view
+        props = CoreWebView2CreationProperties()
+        props.UserDataFolder = str(profile)
+        if language:
+            props.Language = language
+        props.AdditionalBrowserArguments = (
+            f"--proxy-server=http://127.0.0.1:{port} --disable-quic "
+            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"
+            if port is not None else "--no-proxy-server"
+        )
+        view.CreationProperties = props
+        view.Dock = DockStyle.Fill
+        self.panel.Controls.Add(view)
+        view.Hide()
+
+        def initialized(_, args):
+            try:
+                if not args.IsSuccess or Path(view.CoreWebView2.Environment.UserDataFolder).resolve() != profile:
+                    return
+                core = view.CoreWebView2
+                self._configure(core, state)
+                view.KeyDown += self._shortcut_key
+                core.Navigate(MUSE_URL)
+                state["success"] = True
+            finally:
+                ready.set()
+
+        view.CoreWebView2InitializationCompleted += initialized
+        view.EnsureCoreWebView2Async(None)
+
+    def _configure(self, core, state):
+        core.Settings.AreHostObjectsAllowed = False
+        core.Settings.IsWebMessageEnabled = False
+
+        def navigate(_, args):
+            scheme = urlsplit(str(args.Uri)).scheme
+            if scheme not in {"https", "http", "about"}:
+                args.Cancel = True
+
+        core.NavigationStarting += navigate
+        core.NewWindowRequested += lambda sender, args: self._popup(sender, args, state)
+
+    def _popup(self, sender, args, state):
+        from Microsoft.Web.WebView2.WinForms import WebView2
+        from System.Windows.Forms import DockStyle, Form, FormStartPosition
+
+        if urlsplit(str(args.Uri)).scheme not in {"https", "http", "about", ""}:
+            args.Handled = True
+            return
+        deferred = args.GetDeferral()
+        args.Handled = True
+        dialog = Form()
+        dialog.Text = "Muse Desk"
+        if self.window and getattr(self.window, "native", None) and getattr(self.window.native, "Icon", None) is not None:
+            dialog.Icon = self.window.native.Icon
+        dialog.Width = 680
+        dialog.Height = 720
+        dialog.StartPosition = FormStartPosition.CenterParent
+        view = WebView2()
+        view.Dock = DockStyle.Fill
+        dialog.Controls.Add(view)
+        state["popups"].append(dialog)
+        completed = False
+
+        def complete():
+            nonlocal completed
+            if not completed:
+                completed = True
+                deferred.Complete()
+
+        def closed(*_):
+            if dialog in state["popups"]:
+                state["popups"].remove(dialog)
+            complete()
+
+        def initialized(_, result):
+            try:
+                if result.IsSuccess and not dialog.IsDisposed:
+                    self._configure(view.CoreWebView2, state)
+                    view.CoreWebView2.WindowCloseRequested += lambda *_: dialog.Close()
+                    args.NewWindow = view.CoreWebView2
+                else:
+                    dialog.Close()
+            finally:
+                complete()
+
+        dialog.FormClosed += closed
+        view.CoreWebView2InitializationCompleted += initialized
+        try:
+            dialog.Show(self.window.native)
+            apply_form_theme(dialog, self.dark)
+            view.EnsureCoreWebView2Async(sender.Environment)
+        except Exception:
+            dialog.Close()
+            complete()
+
+    def leave(self):
+        if self.active is not None:
+            self._invoke(lambda: self._show(None))
+
+    def close(self, identifier):
+        route = None
+
+        def dispose():
+            nonlocal route
+            session = self.sessions.get(identifier)
+            if session is None:
+                return
+            if session.get("quota_probe"):
+                raise ValueError("请等待该账号的额度更新结束后再关闭。")
+            if self.active == identifier:
+                self._show(None)
+            route = self._dispose_view_only(identifier)
+
+        self._invoke(dispose)
+        if route is not None:
+            route.__exit__(None, None, None)
+
+    def navigate(self, action):
+        if self.active is None or action not in {"back", "forward", "reload", "home"}:
+            return
+
+        def apply():
+            core = self.sessions[self.active]["view"].CoreWebView2
+            if action == "reload":
+                core.Reload()
+            elif action == "home":
+                core.Navigate(MUSE_URL)
+            elif action == "back" and core.CanGoBack:
+                core.GoBack()
+            elif action == "forward" and core.CanGoForward:
+                core.GoForward()
+
+        self._invoke(apply)
+
+    def shutdown(self):
+        # The WinForms message loop has exited and already disposed the controls.
+        for session in self.sessions.values():
+            session["route"].__exit__(None, None, None)
+        self.sessions.clear()
+

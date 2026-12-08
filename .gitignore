@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+MuseDeskData/
+*.musedesk
+frontend/node_modules/
+frontend/dist/
+build/
+release/
+/promo-video/
