@@ -942,7 +942,7 @@ class WorkspaceTests(unittest.TestCase):
             acc_id = account["id"]
 
             initial = app.dispatch("snapshot")["data"]
-            self.assertEqual(initial["ui"], {"theme": "system", "railCollapsed": True, "accountView": "grid", "singleAccountMode": False})
+            self.assertEqual(initial["ui"], {"theme": "system", "railCollapsed": True, "accountView": "grid", "performanceMode": "balanced", "singleAccountMode": False, "autoQuota": True, "autoUpdate": True})
             self.assertFalse(initial["accounts"][0]["suspended"])
 
             self.assertFalse(app.dispatch("saveUi", {"theme": "sepia"})["ok"])
@@ -958,17 +958,17 @@ class WorkspaceTests(unittest.TestCase):
                 set_single_account_mode=Mock(),
             )
             app._account_views = mock_views
-            updated = app.dispatch("saveUi", {"theme": "dark", "railCollapsed": False, "accountView": "list", "singleAccountMode": True})
+            updated = app.dispatch("saveUi", {"theme": "dark", "railCollapsed": False, "accountView": "list", "singleAccountMode": True, "autoQuota": False, "autoUpdate": False})
             self.assertTrue(updated["ok"])
             mock_views.set_rail_collapsed.assert_called_once_with(False)
             mock_views.set_theme.assert_called_once_with("dark")
             mock_views.set_single_account_mode.assert_called_once_with(True)
-            self.assertEqual(updated["data"]["ui"], {"theme": "dark", "railCollapsed": False, "accountView": "list", "singleAccountMode": True})
+            self.assertEqual(updated["data"]["ui"], {"theme": "dark", "railCollapsed": False, "accountView": "list", "performanceMode": "eco", "singleAccountMode": True, "autoQuota": False, "autoUpdate": False})
             self.assertTrue(updated["data"]["accounts"][0]["suspended"])
 
             reloaded = Workspace(data)
             snap = reloaded.dispatch("snapshot")["data"]
-            self.assertEqual(snap["ui"], {"theme": "dark", "railCollapsed": False, "accountView": "list", "singleAccountMode": True})
+            self.assertEqual(snap["ui"], {"theme": "dark", "railCollapsed": False, "accountView": "list", "performanceMode": "eco", "singleAccountMode": True, "autoQuota": False, "autoUpdate": False})
             reloaded.dispatch("saveUi", {"railCollapsed": True})
             self.assertTrue(Workspace(data).dispatch("snapshot")["data"]["ui"]["railCollapsed"])
 
@@ -1083,7 +1083,8 @@ class WorkspaceTests(unittest.TestCase):
             self.assertEqual(accounts_by_id[ids[0]]["review"]["quotaUsed"], 40)
             self.assertEqual(accounts_by_id[ids[0]]["review"]["planName"], "Pro plan")
             self.assertEqual(accounts_by_id[ids[1]]["review"]["sessionState"], "needsLogin")
-            self.assertEqual(accounts_by_id[ids[2]]["review"]["sessionState"], "signedIn")
+            self.assertNotIn("review", accounts_by_id[ids[2]])
+            self.assertEqual(accounts_by_id[ids[2]]["syncError"], "未定位到用量面板")
             self.assertNotIn("review", accounts_by_id[ids[3]])
             self.assertIsNone(app.quota_progress)
 
@@ -1207,6 +1208,11 @@ function run({dialogText, bodyText = '', path = '/chat', page = null} = {}) {
 }
 const quota = 'Free plan\n75% used\nWeekly limit resets on Dec 13';
 assert.equal(run({bodyText: quota}).status, 'pending');
+assert.equal(run({bodyText: quota}).stage, 'settings');
+assert.equal(run({dialogText: '账户设置\n用量与限额\n每周用量 45％'}).status, 'ok');
+assert.equal(run({dialogText: '设置\n使用量'}).stage, 'panel');
+assert.equal(run({dialogText: '设置\n通用\n浏览器'}).stage, 'missingTab');
+assert.equal(run({path: '/zh-CN/settings/usage', page: {innerText: quota}}).status, 'ok');
 assert.equal(run({dialogText: 'Share conversation\n' + quota}).status, 'pending');
 clicks = 0;
 assert.equal(run({dialogText: 'Settings\nGeneral\nUsage'}).status, 'pending');

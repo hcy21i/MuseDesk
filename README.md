@@ -9,7 +9,7 @@
 独立 WebView2 配置隔离 · 代理池与 Clash Verge 节点路由 · 自动额度巡检 · Skill 社区与本地仓库 · 加密备份
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D4?style=flat-square&logo=windows)](https://github.com/hcy21i/MuseDesk/releases/latest)
-[![Release](https://img.shields.io/badge/Release-v0.1.0-10B981?style=flat-square)](https://github.com/hcy21i/MuseDesk/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v1.2.0-10B981?style=flat-square)](https://github.com/hcy21i/MuseDesk/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square)](LICENSE)
 [![Stack](https://img.shields.io/badge/Stack-Python%203.12%20%7C%20React%2019%20%7C%20WebView2-1B4BE4?style=flat-square)](#项目结构)
 [![CI](https://github.com/hcy21i/MuseDesk/actions/workflows/ci.yml/badge.svg)](https://github.com/hcy21i/MuseDesk/actions/workflows/ci.yml)
@@ -59,6 +59,49 @@ Muse Desk 源码采用 [MIT 许可证](LICENSE)。第三方依赖适用各自的
 ### 方式一：直接下载 Windows 便携版（推荐）
 
 无需安装 Python 或 Node.js，仅需系统自带或安装 **Microsoft Edge WebView2 Runtime**（Windows 11 默认内置）。
+
+### v1.2.0 窗口与性能
+
+- 勾选两个或四个账号，选择显示器后点击「左右分屏」或「四宫格」。排列顺序与勾选顺序一致，布局按显示器可用区域计算。可单独打开、定位、置顶或收回窗口。
+- 软件在工作区的 window-layout.json 记录窗口位置、尺寸与置顶状态。重新启动后点击「恢复上次窗口」可按原布局重新打开独立窗口和退出时的主窗口账号。若原屏幕断开，窗口会回到主屏幕范围内。请自行保存未发送的内容，恢复账号不包含草稿与具体对话。
+- 资源面板每 3 秒采样进程树的 CPU 和工作集内存。工作集之和可能重复统计共享内存。节能模式尽快释放空闲后台页面，均衡与性能模式分别最多保留 1 个和 5 个普通后台页面。独立窗口及检测到草稿、生成任务或弹窗的页面不自动释放。
+- 列表模式下额度详情可换行，操作区与额度区分别占用固定的列，窄窗口切换为双列。
+
+### v1.1.0 工作台与额度中心
+
+- 工作台顶部可查看运行状态、周额度平均剩余和待关注账号。默认排序时拖动头像旁的手柄，或右键选择上移、下移。置顶账号和普通账号分别排序。点击「…」可编辑、设置提醒或移除账号。
+- 「批量管理」支持分组、取消分组、置顶和同步额度。只处理当前筛选结果内勾选的账号。
+- 「额度中心」按近一小时有效读数排名。点击账号查看近 7 天或 30 天趋势。升级后每天保留本地时间最后一次成功同步的周额度，缺失日期留空。
+- 「通知中心」记录同步异常、恢复和周额度剩余不超过 10% 等变化，最多保留 100 条。可筛选未读或清理已读。
+- Ctrl+K 支持空格分隔的多个关键词，可定位账号、项目、代理、收藏和 Skill。设置分为「通用与更新」「浏览器与网络」「数据与安全」。
+
+### v1.0.1 数据继承与恢复
+
+- 运行「启动 Muse Desk.cmd」优先启动 `release/current/MuseDesk/MuseDesk.exe`。源码开发可直接运行 app_main.py，源码工作区独立。
+- 便携版优先使用程序目录中已有的 MuseDeskData。空目录启动时，沿用当前 Windows 用户上次登记的工作区。位置记录在 `%LOCALAPPDATA%/MuseDesk/workspace-location.json`。原磁盘不在线时先恢复连接。首次没有登记时会检查相邻 MuseDesk 和 vX.Y.Z/MuseDesk 目录，按更新时间询问。确认后直接使用原目录，请勿删除它。
+- 设置中「复制完整工作区」会在所选位置新建 MuseDeskData。请先关闭账号窗口。复制包含登录环境、锁文件、Skill 和备份，排除 runtime，外部素材仅保留引用。副本没有额外加密，请妥善保存。迁移时将副本放到新程序旁，退出原程序后再启动。跨电脑或 Windows 用户可能需要重新登录和配置凭据。
+- 应用内更新前与首次打开旧配置时都会在 backups 留下加密配置备份。正常退出后刷新 last-clean.musedesk。如果配置文件损坏，启动页可恢复上次正常配置或选择备份。异常退出后先核对账号再继续自动同步。日志位于 runtime/desktop.log，记录启动、退出、迁移及错误类型。
+
+### v1.0.0 工作台
+
+- 在「项目空间」新建项目并勾选账号、Skill 和常用文件。项目展示所选账号的全部收藏对话，共用同一份资源。删除项目会删除工作记录，保留账号和素材。
+- 打开 Muse 后点击顶部「分离到独立窗口」。再打开另一个账号即可并排工作。点击独立窗口的关闭按钮可收回后台，在工作台打开同一账号可继续编辑。要结束会话，请在账号卡片关闭内嵌页面。
+- 「设置 → 工作台管理」可重看新手引导，设置启动密码，查看存储占用，恢复已归档账号环境，备份配置和修复失效引用。修复前请连接存放常用文件的移动磁盘。修复会先自动备份配置。
+- 配置备份包含项目和资源引用，不含浏览器环境、Skill 正文、外部文件或工作台密码。迁移前请另行保存原文件。环境恢复前请关闭对应账号，当前环境会先归档。
+
+v0.4.0 增加以下日常操作。
+
+- **IP 与代理池** 选择「可分配出口」查看当前模式下可用的线路。同出口默认折叠，展开不会删除节点。「推荐绑定」优先选择本次筛选中已测速的空闲出口，确认后才切换已关闭账号的网络。检测筛选项包含折叠线路，清理始终作用于全池。
+- **Skill 社区** 可以收藏精选与本地 Skill，在「我的收藏 · 常用文件」集中使用。正文使用 `{{产品名}}`、`{{风格}}` 等参数，使用前会弹出填写窗口。GitHub 来源的技能包可检查同一分支的文件差异，更新时保留一个完整的旧版本，可通过「检查更新 → 查看上一版」恢复。
+- **对话与文件** 在内嵌页的更多工具中收藏带独立链接的对话，或选中文字后点击「任务接续 / 导出」，确认内容后填到目标账号草稿。常用文件仅记录路径，Ctrl+K 可搜索并复制文件，再在输入框中粘贴。工作区备份包含收藏与路径，原始文件及技能包需另行备份。
+
+v0.3.0 支持点击头像置顶，在编辑账号时设置文字或表情头像。设置页可开启紧凑布局。托盘可打开命令面板、返回工作台、返回上一个账号或更新额度。
+
+内嵌页顶部点击相机，拖动选择区域，按 Esc 或右键取消。截图只交给当前 Muse 网页的输入框，网页可能立即上传附件，请核对后再发送。内嵌页检测到生成控件消失时会提示回复结束，后台未读回复会显示铃铛。周额度从用尽恢复到可用时，在下一次成功同步后通知。消息由 Windows 托盘发送，受系统通知设置影响。
+
+「设置」可关闭启动检查更新及自动同步。工作台可见时，停留约 30 秒开始逐个检查超过一小时未检查的账号，跳过内嵌会话。点击停止暂停自动同步一小时。手动更新可检查已打开的账号。推荐只考虑最近一小时成功同步且周额度有剩余、无已知异常的账号。隐私概览仅隐藏当前工作台信息，不遮挡其他窗口。
+
+Windows 便携版可在设置中确认下载带有 SHA-256 的正式版，退出后替换程序文件，稍后手动重开。更新不覆盖 MuseDeskData。首次安装步骤如下。
 
 1. 前往 [Releases 最新版本页](https://github.com/hcy21i/MuseDesk/releases/latest) 下载 **`MuseDesk-Windows.zip`**。
 2. 将压缩包**完整解压**到本地目录（请勿直接在压缩包预览窗口内双击运行）。
@@ -123,7 +166,9 @@ pnpm --dir frontend build
 | 快捷键 | 适用范围 | 作用 |
 | :--- | :--- | :--- |
 | `Ctrl + 1` ~ `Ctrl + 9` | 全局（主界面与内嵌页） | 按列表顺序打开或切换到前 9 个账号（置顶账号优先） |
-| `Ctrl + K` | 全局（主界面与内嵌页） | 打开 / 关闭快速切号搜索面板 |
+| `Ctrl + K` | 主界面与内嵌页 | 搜索账号、本地 Skill 和命令，用方向键选择、回车执行 |
+| `Ctrl + Alt + K` | Windows | 唤起命令面板，快捷键被占用时可改用托盘 |
+| Ctrl + 反引号 | 主界面与内嵌页 | 返回本次启动中上一个使用过的账号 |
 | `Ctrl + B` | 内嵌账号工作区 | 展开或收起顶部扩展工具栏 |
 | `Enter` / `Esc` | 快速切号搜索面板 | 回车切换到第一个匹配账号 / Esc 关闭搜索 |
 
@@ -216,7 +261,7 @@ pnpm --dir frontend dev
 # 前端类型检查与生产构建
 pnpm --dir frontend build
 
-# 运行全量后端单元测试（52 项）
+# 运行全量后端单元测试
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
@@ -235,7 +280,9 @@ pnpm --dir frontend build
 .\build-windows.ps1
 ```
 
-构建完成后会在 `release/MuseDesk-Windows.zip` 生成便携包，并同步更新 `release/MuseDesk/` 解压目录。
+构建完成后会在 `release/MuseDesk-Windows.zip` 生成便携包，并同步更新 `release/current/MuseDesk/` 解压目录。只生成发布包时使用 `./build-windows.ps1 -PackageOnly`，可保留运行中的旧版。
+
+发布前同步更新 `backend/updates.py`、`frontend/package.json` 和 CHANGELOG。推送对应的 `v主版本.次版本.修订号` 标签会触发 Windows 测试、构建、更新器解包验证和 GitHub Release 草稿创建。核对发行说明、ZIP 与同名 .sha256 文件后手动发布。客户端只检查已发布的稳定版本。
 
 ---
 

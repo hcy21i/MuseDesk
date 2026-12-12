@@ -1,0 +1,32 @@
+name: Windows release
+on:
+  push:
+    tags: ['v*.*.*']
+permissions:
+  contents: write
+jobs:
+  package:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Prepare Windows build
+        run: |
+          python -m venv .venv
+          .venv/Scripts/python.exe -m pip install -r requirements.txt 'pyinstaller>=6.20,<7'
+      - name: Run tests
+        run: .venv/Scripts/python.exe -m unittest discover -s tests -v
+      - name: Package and verify
+        run: ./build-windows.ps1 -PackageOnly -Tag $env:GITHUB_REF_NAME
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create $env:GITHUB_REF_NAME --verify-tag --draft --title "Muse Desk $env:GITHUB_REF_NAME" --notes-file build/release-notes.md release/MuseDesk-Windows.zip release/MuseDesk-Windows.zip.sha256

@@ -13,11 +13,12 @@ from time import monotonic, sleep
 from urllib.parse import urlsplit
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
+from backend import updates, management, continuity, dashboard, window_layout
 from backend.backup import backup_name, export_settings, read_settings
 from backend.browser import EXECUTABLES, MUSE_URL, browser_paths, close_windows, running, runtime_path, start_worker, window_handles
 from backend.clash import CORE_NAMES, detect_core, node_revision, read_configuration, verge_profiles
 from backend.proxy import check_exit, check_exit_port, check_https_port, proxy_port
-from backend.github_skills import find_community_repos, import_github_skills, open_community_source, read_community_skill
+from backend.github_skills import update_bundle, find_community_repos, import_github_skills, open_community_source, read_community_skill
 from backend.quota_parser import parse_usage_text
 from backend.skills import (
     delete_skill,
@@ -70,6 +71,22 @@ def normalized_ip(value):
     return str(getattr(address, "ipv4_mapped", None) or address)
 
 
+PARAMETER = re.compile(r"\{\{\s*([\w.-]{1,32})\s*\}\}")
+
+
+def template_fields(text):
+    return list(dict.fromkeys(PARAMETER.findall(text)))
+
+
+def conversation_url(url):
+    parsed = urlsplit(url)
+    if parsed.scheme != "https" or parsed.netloc not in ("muse.ai", "www.muse.ai") or (
+        parsed.path in ("", "/") and not parsed.query and not parsed.fragment
+    ) or parsed.path.startswith(("/auth", "/login", "/settings")):
+        raise ValueError("请先打开有独立链接的 Muse 对话。")
+    return url
+
+
 class Workspace:
     def __init__(
         self,
@@ -81,13 +98,22 @@ class Workspace:
         choose_skill_files=None,
         choose_skill_folder=None,
         choose_skill_export=None,
+        choose_files=None,
+        choose_destination=None,
     ):
         self.data_dir = data_dir
         self.lock = RLock()
+        self.access = management.DeskLock(data_dir)
+        self.gate = RLock()
+        self.pending = 0
+        self.pending_changes = 0
         self.choose_backup = choose_backup
         self.hide_window = hide_window
         self.choose_clash_file = choose_clash_file
         self.choose_context = choose_context
+        self.choose_files = choose_files
+        self.choose_destination = choose_destination
+        self.interrupted = False
         self.choose_skill_files = choose_skill_files
         self.choose_skill_folder = choose_skill_folder
         self.choose_skill_export = choose_skill_export
@@ -96,11 +122,66 @@ class Workspace:
         self.quota_progress = None
         self._quota_cancel = None
         self._account_views = None
+        self.notify = None
+        self.launcher_available = False
+        self.meter = window_layout.ResourceMeter()
         self._browser_cache = None
 
     def dispatch(self, command, payload=None):
+        payload = payload or {}
+        with self.gate:
+            try:
+                if command == "lockStatus":
+                    return {"ok": True, "data": self.access.locked}
+                if command == "unlock" and self.access.locked:
+                    self.access.verify(payload["pin"])
+                    if self._account_views:
+                        self._account_views.set_locked(False)
+                    self.access.locked = False
+                    return {"ok": True, "data": False}
+                if self.access.locked:
+                    raise ValueError("工作台已锁定。")
+                if command == "lock":
+                    if not self.access.path.exists():
+                        raise ValueError("请先在设置中创建工作台密码。")
+                    if self.pending:
+                        raise ValueError("操作进行中，请稍后再锁定。")
+                    if self._account_views:
+                        self._account_views.set_locked(True)
+                    self.access.locked = True
+                    return {"ok": True, "data": True}
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+            except Exception:
+                return {"ok": False, "error": "无法切换工作台锁定状态。"}
+            self.pending += 1
+            changing = command not in {"snapshot", "checkUpdate", "outboundNetwork", "listClashProfiles",
+                                       "checkProgress", "quotaProgress", "findCommunityRepos", "storage"}
+            if changing:
+                self.pending_changes += 1
+        try:
+            return self._dispatch(command, payload)
+        finally:
+            with self.gate:
+                self.pending -= 1
+                if changing:
+                    self.pending_changes -= 1
+
+    def _dispatch(self, command, payload):
         methods = {
-            "snapshot": self._snapshot, "saveAccount": self._save_account,
+            "recoverSettings": self._recover_settings,
+            "copyWorkspace": self._copy_workspace,
+            "openLog": lambda _: os.startfile(self.data_dir / "runtime" / "desktop.log"),
+            "resumeSession": self._resume_session,
+            "editAccounts": lambda p: self._dashboard(dashboard.edit_accounts, p),
+            "notifications": lambda p: self._dashboard(dashboard.manage_notifications, p),
+            "project": self._project, "setPassword": self._password,
+            "resources": self._resources, "arrange": self._arrange, "pinWindow": self._pin_window,
+            "detach": self._detach, "storage": lambda _: management.storage(self.data_dir),
+            "restoreArchive": self._restore_archive,
+            "diagnose": lambda p: management.diagnose(self, p.get("repair") is True),
+            "localBackup": self._local_backup,
+            "snapshot": self._snapshot, "saveAccount": self._save_account, "pinAccount": self._pin_account,
             "deleteAccount": self._delete_account, "openAccount": self._open_account,
             "closeAccount": self._close_account, "saveProxy": self._save_proxy,
             "deleteProxy": self._delete_proxy, "checkProxy": self._check_proxy,
@@ -126,9 +207,28 @@ class Workspace:
             "importGitHubSkills": self._import_github_skills,
             "exportSkill": self._export_skill, "revealSkill": self._reveal_skill,
             "openSkillsDir": self._open_skills_dir,
-            "saveUi": self._save_ui,
+            "saveUi": self._save_ui, "library": self._library,
+            "bindProxy": self._bind_proxy, "openBookmark": self._open_bookmark,
+            "handoff": self._handoff,
         }
         try:
+            if command == "skillTemplate":
+                raw = self._template(payload)
+                if len(raw) > 32_000:
+                    raise ValueError("Skill 正文太长，请复制内容或上传原文件。")
+                return {"ok": True, "data": {"fields": template_fields(raw), "template": raw}}
+            if command == "updateSkill":
+                with self.lock:
+                    result = update_bundle(self.data_dir, payload["id"], payload.get("token"), payload.get("restore"))
+                    if result is None:
+                        result = {**self._snapshot({}), "notice": "已切换 Skill 版本，原版可从版本管理恢复。"}
+                    return {"ok": True, "data": result}
+            if command == "screenshot":
+                return {"ok": True, "data": self._account_views.screenshot(payload["id"])}
+            if command == "checkUpdate":
+                return {"ok": True, "data": updates.check()}
+            if command == "installUpdate":
+                return {"ok": True, "data": updates.prepare(payload["version"], self._upgrade_checkpoint)}
             if command == "useSkillInMuse":
                 return {"ok": True, "data": self._use_skill_in_muse(payload or {})}
             if command == "findCommunityRepos":
@@ -139,11 +239,11 @@ class Workspace:
             if command == "checkProxy":
                 return {"ok": True, "data": self._check_proxy(payload or {})}
             if command == "checkAllProxies":
-                return {"ok": True, "data": self._check_proxies()}
+                return {"ok": True, "data": self._check_proxies(ids=(payload or {}).get("ids"))}
             if command == "refreshQuota":
                 return {"ok": True, "data": self._refresh_quotas((payload or {})["id"], accepted=(payload or {}).get("acceptedExitIp"))}
             if command == "refreshAllQuotas":
-                return {"ok": True, "data": self._refresh_quotas()}
+                return {"ok": True, "data": self._refresh_quotas(mode=payload.get("mode"), ids=payload.get("ids"))}
             with self.lock:
                 return {"ok": True, "data": methods[command](payload or {})}
         except ExitChanged as error:
@@ -152,8 +252,142 @@ class Workspace:
             return {"ok": False, "error": str(error)}
         except (KeyError, TypeError):
             return {"ok": False, "error": "操作参数无效，请刷新后重试。"}
-        except Exception:
+        except Exception as error:
+            continuity.log.error("command=%s failure=%s", command if command in methods else "other", type(error).__name__)
             return {"ok": False, "error": "本地操作失败，请检查程序目录权限与 Windows 用户。"}
+
+    def _dashboard(self, change, payload):
+        workspace = load(self.data_dir)
+        change(workspace, payload)
+        self._save(workspace)
+        return self._snapshot({})
+
+    def _upgrade_checkpoint(self):
+        with self.lock:
+            continuity.checkpoint(self.data_dir)
+
+    def _resume_session(self, _):
+        self.interrupted = False
+        return self._snapshot({})
+
+    def _copy_workspace(self, _):
+        if not self.choose_destination:
+            raise ValueError("请从桌面工作台导出。")
+        workspace = load(self.data_dir)
+        if self.quota_progress or self.check_progress or any(self._account_active(key) for key in workspace["accounts"]):
+            raise ValueError("请先关闭账号窗口并等待检测完成。")
+        folder = self.choose_destination()
+        if not folder:
+            return "已取消复制。"
+        dest = folder / continuity.DATA_NAME
+        count = continuity.copy_workspace(self.data_dir, dest)
+        return f"已复制并校验 {count} 个文件，工作区副本位于 {dest}。"
+
+    def _recover_settings(self, payload):
+        try:
+            load(self.data_dir)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            path = (self.data_dir / "backups" / "last-clean.musedesk"
+                    if payload.get("lastClean") else self.choose_backup(None))
+            if not path:
+                raise ValueError("已取消恢复。")
+            restored = read_settings(path)
+            original = self.data_dir / "workspace.json"
+            copy = self.data_dir / "backups" / f"damaged-{uuid4().hex}.json"
+            if original.exists():
+                write_bytes(copy, original.read_bytes())
+            self._save(restored)
+            return self._snapshot({})
+        raise ValueError("当前配置可读取，请通过设置恢复备份。")
+
+    def _local_backup(self, _):
+        path = export_settings(self.data_dir / "backups" / backup_name(), load(self.data_dir))
+        return f"已创建加密配置备份 backups/{path.name}"
+
+    def _restore_archive(self, payload):
+        identifier = payload["id"]
+        name = payload["name"]
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", identifier) or not re.fullmatch(
+                re.escape(identifier) + r"-[0-9]{8}-[0-9]{6}-[0-9]{6}", name):
+            raise ValueError("存档名称无效。")
+        root = self.data_dir.resolve()
+        source = root / "profile-backups" / name
+        target = root / "profiles" / identifier
+        if source.resolve() != source or not source.is_dir() or target.resolve() != target:
+            raise ValueError("存档路径无效。")
+        if identifier not in load(root)["accounts"] or self.quota_progress is not None or self._account_active(identifier):
+            raise ValueError("请先关闭账号并等待额度更新完成。")
+        target.parent.mkdir(exist_ok=True)
+        previous = None
+        if target.exists():
+            previous = source.parent / f"{identifier}-{datetime.now():%Y%m%d-%H%M%S-%f}"
+            target.rename(previous)
+        try:
+            source.rename(target)
+        except OSError:
+            if previous:
+                previous.rename(target)
+            raise
+        return "已恢复账号环境。"
+
+    def _password(self, payload):
+        self.access.configure(payload.get("old", ""), payload["pin"])
+        return self._snapshot({})
+
+    def _project(self, payload):
+        workspace = load(self.data_dir)
+        management.change_project(workspace, self.data_dir, payload)
+        self._save(workspace)
+        return self._snapshot({})
+
+    def _resources(self, _):
+        views = self._account_views
+        return {**self.meter.sample(), "screens": window_layout.screens(),
+                "previous": views.previous_windows + ([views.previous_active] if views.previous_active else []),
+                "pinned": [key for key, item in views.positions.items() if item.get("top")]}
+
+    def _pin_window(self, payload):
+        self._account_views.pin_window(payload["id"], payload["enabled"] is True)
+        return self._snapshot({})
+
+    def _arrange(self, payload):
+        views = self._account_views
+        workspace = load(self.data_dir)
+        restore = payload.get("restore") is True
+        ids = ([i for i in views.previous_windows if i in workspace["accounts"]]
+               if restore else payload["ids"])
+        if not restore and (len(ids) not in (2, 4) or len(set(ids)) != len(ids)):
+            raise ValueError("请选择两个或四个不同账号。")
+        active = views.previous_active if restore and views.previous_active in workspace["accounts"] else None
+        accounts = dashboard.selected_accounts(workspace, ids) if ids or not active else []
+        for account in accounts:
+            identifier = account["id"]
+            if views.sessions.get(identifier, {}).get("window"):
+                continue
+            try:
+                self._float_account({"id": identifier})
+            except ExitChanged as error:
+                raise ValueError(f"「{account['name']}」出口发生变化，请先单独打开确认，再重试排列。") from error
+            except ValueError as error:
+                raise ValueError(f"「{account['name']}」打开失败：{error} 已打开的独立窗口已保留。") from error
+        if not restore:
+            views.arrange(ids, payload.get("screen"))
+        elif active and active not in ids:
+            try:
+                self._start_embedded({"id": active})
+            except ExitChanged as error:
+                raise ValueError("上次的主窗口账号出口已变化，请单独打开并确认。") from error
+        return self._snapshot({})
+
+    def _detach(self, payload):
+        self._float_account(payload)
+        return self._snapshot({})
+
+    def _float_account(self, payload):
+        account = load(self.data_dir)["accounts"][payload["id"]]
+        if account["id"] not in self._account_views.sessions:
+            self._start_embedded(payload)
+        self._account_views.detach(account["id"], account["name"])
 
     def _snapshot(self, _):
         workspace = load(self.data_dir)
@@ -197,16 +431,32 @@ class Workspace:
         rail_collapsed = bool(getattr(self._account_views, "rail_collapsed", raw_ui.get("railCollapsed", True)))
         account_view = raw_ui.get("accountView") if raw_ui.get("accountView") in {"grid", "list"} else "grid"
         return {
+            "notifications": workspace.get("notifications", []),
+            "projects": workspace.get("projects", []),
+            "hasPassword": self.access.path.exists(),
+            "guided": raw_ui.get("guided", bool(workspace["accounts"])) is True,
+            "dataPath": str(self.data_dir),
+            "interrupted": self.interrupted,
+            "favorites": workspace.get("favorites", []),
+            "bookmarks": workspace.get("bookmarks", []),
+            "files": workspace.get("files", []),
+            "version": updates.VERSION,
+            "launcherAvailable": self.launcher_available,
+            "compact": raw_ui.get("compact") is True,
             "activeEmbedded": self._account_views.active if self._account_views else None,
             "allowSharedExit": allow_shared,
-            "ui": {"theme": theme, "railCollapsed": rail_collapsed, "accountView": account_view,
-                   "singleAccountMode": raw_ui.get("singleAccountMode") is True},
+            "ui": {"autoQuota": raw_ui.get("autoQuota") is not False,
+                   "autoUpdate": raw_ui.get("autoUpdate") is not False, "theme": theme, "railCollapsed": rail_collapsed, "accountView": account_view,
+                   "performanceMode": window_layout.performance_mode(raw_ui),
+                   "singleAccountMode": window_layout.performance_mode(raw_ui) == "eco"},
             "clash": {"source": clash.get("source", ""), "core": core if core and Path(core).is_file() else "",
                       "filter": clash.get("filter", ""), "exclude": clash.get("exclude", ""),
                       "sources": source_list},
             "skills": list_skills(self.data_dir),
             "accounts": [
                 {**account, "running": running(self.data_dir, account["id"]) is not None,
+                 "floating": bool(self._account_views and self._account_views.sessions.get(account["id"], {}).get("window")),
+                 "unread": bool(self._account_views and self._account_views.sessions.get(account["id"], {}).get("unread")),
                  "embedded": bool(self._account_views and account["id"] in self._account_views.sessions),
                  "suspended": bool(self._account_views and self._account_views.sessions.get(account["id"], {}).get("suspended"))}
                 for account in workspace["accounts"].values()
@@ -242,6 +492,10 @@ class Workspace:
         return running(self.data_dir, account_id) or (self._account_views and account_id in self._account_views.sessions)
 
     def _open_embedded(self, payload):
+        self._start_embedded(payload)
+        return self._snapshot({})
+
+    def _start_embedded(self, payload):
         if self._account_views is None:
             raise ValueError("内嵌工作区尚未就绪，请使用外部浏览器。")
         workspace = load(self.data_dir)
@@ -251,7 +505,6 @@ class Workspace:
             self._check_launch_exit(workspace, account, payload.get("acceptedExitIp"), port)
 
         self._account_views.open(account, proxy, workspace.get("clash"), verify_port=verify)
-        return self._snapshot({})
 
     def _check_launch_exit(self, workspace, account, accepted, port):
         try:
@@ -274,7 +527,14 @@ class Workspace:
                 raise ValueError(f"出口 IP 已从 {expected} 变为 {observed}。请先关闭此账号的其他窗口再确认。")
             if accepted != observed:
                 raise ExitChanged(expected, observed)
-        if account.get("launchExitIp") != observed:
+        # Only reconcile the cached proxy result after all exit checks passed.
+        proxy = workspace["proxies"].get(account.get("proxyId"))
+        refresh_proxy = proxy is not None and (proxy.get("exitIp") != observed or proxy.get("exitError"))
+        if refresh_proxy:
+            proxy.update(exitIp=observed, checkedAt=utc_now())
+            proxy.pop("exitError", None)
+            proxy.pop("latencyMs", None)
+        if refresh_proxy or account.get("launchExitIp") != observed:
             account["launchExitIp"] = observed
             self._save(workspace)
 
@@ -331,13 +591,93 @@ class Workspace:
     def _read_skill(self, payload):
         return read_skill(self.data_dir, payload["id"])
 
-    def _use_skill_in_muse(self, payload):
-        identifier = payload["id"]
+    def _bind_proxy(self, payload):
+        workspace = load(self.data_dir)
+        account = workspace["accounts"][payload["id"]]
+        proxy = workspace["proxies"][payload["proxyId"]]
+        if not proxy.get("exitIp") or proxy.get("exitError") or proxy.get("unavailable") or (proxy.get("museCheck") or {}).get("ok") is False:
+            raise ValueError("请先检测节点出口。")
+        if payload.get("exitIp", proxy["exitIp"]) != proxy["exitIp"]:
+            raise ValueError("节点出口已变化，请重新选择。")
+        if account.get("proxyId") != payload.get("previous"):
+            raise ValueError("账号绑定已变化，请重新选择。")
+        return self._save_account({**account, "proxyId": proxy["id"]})
+
+    def _library(self, payload):
+        workspace = load(self.data_dir)
+        action = payload["action"]
+        if action == "favorite":
+            items = workspace.setdefault("favorites", [])
+            source = payload["source"]
+            key = source.get("skillId") or source["url"]
+            match = next((x for x in items if (x.get("skillId") or x.get("url")) == key), None)
+            if match:
+                items.remove(match)
+            else:
+                items.append(source)
+        elif action == "bookmark":
+            identifier = self._account_views.active
+            page = self._account_views.bookmark()
+            url = conversation_url(page["url"])
+            items = workspace.setdefault("bookmarks", [])
+            items[:] = [x for x in items if (x["accountId"], x["url"]) != (identifier, url)]
+            items.insert(0, {"id": uuid4().hex, "title": page["title"] or "Muse 对话",
+                             "url": url, "accountId": identifier})
+        elif action == "files":
+            items = workspace.setdefault("files", [])
+            for name in self.choose_files():
+                if not any(x["path"] == str(name) for x in items):
+                    items.append({"id": uuid4().hex, "path": str(name), "name": Path(name).name})
+        elif action in ("bookmarks", "filesRemove"):
+            key = "bookmarks" if action == "bookmarks" else "files"
+            workspace[key] = [x for x in workspace.get(key, []) if x["id"] != payload["id"]]
+            management.prune_links(workspace, self.data_dir)
+        elif action == "copyFile":
+            entry = next((x for x in workspace.get("files", []) if x["id"] == payload["id"]), None)
+            if not entry or not Path(entry["path"]).is_file():
+                raise ValueError("文件已移动或不存在，请重新添加。")
+            self._account_views.copy_file(entry["path"])
+            return "已复制文件，请在对话框按 Ctrl+V 粘贴。"
+        else:
+            raise ValueError("未知操作。")
+        self._save(workspace)
+        return self._snapshot({})
+
+    def _open_bookmark(self, payload):
+        item = next((b for b in load(self.data_dir).get("bookmarks", []) if b["id"] == payload["id"]), None)
+        if not item:
+            raise ValueError("收藏已移除。")
+        url = conversation_url(item["url"])
+        identifier = item["accountId"]
+        if identifier in self._account_views.sessions and self._account_views.has_draft(identifier):
+            raise ValueError("该账号有草稿、正在生成或页面暂时无法确认，请先打开账号检查。")
+        snapshot = self._open_embedded({**payload, "id": identifier})
+        self._account_views.visit_bookmark(identifier, url)
+        return snapshot
+
+    def _handoff(self, payload):
+        text = payload["text"].strip()
+        if not 0 < len(text) <= 32000:
+            raise ValueError("请填写 1 至 32000 字的接续内容。")
+        snapshot = self._open_embedded(payload)
+        draft = "请根据以下上下文继续任务：\n\n" + text
+        if self._account_views.fill_skill_draft(payload["id"], draft) == "filled":
+            return {**snapshot, "notice": "上下文已填入草稿，请检查后发送。"}
+        return {**snapshot, "notice": "没有覆盖现有内容，可复制上下文后粘贴。", "skillCopy": draft}
+
+    def _template(self, payload):
         if payload.get("skillId"):
             with self.lock:
-                raw = read_skill(self.data_dir, payload["skillId"])["raw"]
-        else:
-            raw = read_community_skill(payload["url"])
+                return read_skill(self.data_dir, payload["skillId"])["raw"]
+        return read_community_skill(payload["url"])
+
+    def _use_skill_in_muse(self, payload):
+        identifier = payload["id"]
+        raw = payload.get("template") or self._template(payload)
+        values = payload.get("values", {})
+        if any(not values.get(key, "").strip() for key in template_fields(raw)):
+            raise ValueError("请填写 Skill 所需参数。")
+        raw = PARAMETER.sub(lambda m: values[m[1]].strip(), raw)
         raw = raw.strip()
         if not raw:
             raise ValueError("这个 Skill 还没有正文。")
@@ -366,6 +706,14 @@ class Workspace:
 
     def _delete_skill(self, payload):
         delete_skill(self.data_dir, payload["id"])
+        workspace = load(self.data_dir)
+        if "favorites" in workspace:
+            workspace["favorites"] = [x for x in workspace["favorites"] if x.get("skillId") != payload["id"]]
+        management.prune_links(workspace, self.data_dir)
+        self._save(workspace)
+        previous = self.data_dir / "skill-history" / payload["id"]
+        if previous.is_dir():
+            rmtree(previous)
         return {**self._snapshot({}), "notice": "已移除 Skill。"}
 
     def _import_skill_files(self, _):
@@ -635,6 +983,16 @@ class Workspace:
         self.hide_window()
         return ""
 
+    def _pin_account(self, payload):
+        workspace = load(self.data_dir)
+        account = workspace["accounts"][payload["id"]]
+        if payload.get("pinned") is True:
+            account["pinned"] = True
+        else:
+            account.pop("pinned", None)
+        self._save(workspace)
+        return self._snapshot({})
+
     def _save_account(self, payload):
         workspace = load(self.data_dir)
         account_id = payload.get("id") or uuid4().hex
@@ -678,6 +1036,13 @@ class Workspace:
             **(previous or {}),
             "id": account_id, "name": name, "note": note, "browser": kind, "proxyId": proxy_id,
         }
+        avatar = payload.get("avatar", account.get("avatar", "")).strip()
+        if len(avatar) > 4:
+            raise ValueError("头像最多支持 4 个字符。")
+        if avatar:
+            account["avatar"] = avatar
+        else:
+            account.pop("avatar", None)
         if group:
             account["group"] = group
         else:
@@ -799,6 +1164,11 @@ class Workspace:
 
         workspace = load(self.data_dir)
         del workspace["accounts"][account_id]
+        if "notifications" in workspace:
+            workspace["notifications"] = [n for n in workspace["notifications"] if n["accountId"] != account_id]
+        management.prune_links(workspace, self.data_dir)
+        if "bookmarks" in workspace:
+            workspace["bookmarks"] = [b for b in workspace["bookmarks"] if b["accountId"] != account_id]
         self._save(workspace)
         return self._snapshot({})
 
@@ -863,7 +1233,7 @@ class Workspace:
             self.quota_progress = {**self.quota_progress, "cancelling": True}
         return ""
 
-    def _refresh_quotas(self, only=None, accepted=None):
+    def _refresh_quotas(self, only=None, accepted=None, mode=None, ids=None):
         with self.lock:
             if self._account_views is None or not hasattr(self._account_views, "inspect_quota"):
                 raise ValueError("内嵌工作区尚未就绪，无法自动查询额度。")
@@ -871,6 +1241,19 @@ class Workspace:
                 raise ValueError("额度自动更新正在进行。")
             workspace = load(self.data_dir)
             targets = [workspace["accounts"][only]] if only else list(workspace["accounts"].values())
+            if ids is not None:
+                targets = dashboard.selected_accounts(workspace, ids)
+            if mode == "failed":
+                targets = [a for a in targets if a.get("syncError")]
+            elif mode == "auto":
+                cutoff = datetime.now(timezone.utc).timestamp() - 3600
+                targets = [a for a in targets if a["id"] not in self._account_views.sessions
+                           and (not a.get("checkedQuotaAt") or
+                                datetime.fromisoformat(a["checkedQuotaAt"]).timestamp() <= cutoff)]
+                if not targets:
+                    return self._snapshot({})
+                # Give the user a chance to open an account between automatic probes.
+                targets = targets[:1]
             if not targets:
                 raise ValueError("还没有可更新的账号。")
             cancel = Event()
@@ -918,8 +1301,17 @@ class Workspace:
                 except InterruptedError:
                     cancelled = True
                     break
-                except (ExitChanged, ValueError):
-                    if only:
+                except (ValueError, OSError, RuntimeError) as error:
+                    with self.lock:
+                        latest = load(self.data_dir)
+                        current = latest["accounts"].get(account["id"])
+                        if current is not None:
+                            current["checkedQuotaAt"] = utc_now()
+                            previous_error = current.get("syncError")
+                            current["syncError"] = str(error) if isinstance(error, ValueError) else "网络或浏览器连接失败"
+                            dashboard.record_result(latest, current, previous_error, None)
+                            self._save(latest)
+                    if only and isinstance(error, ValueError):
                         raise
                     failed += 1
                     with self.lock:
@@ -931,76 +1323,63 @@ class Workspace:
                     latest = load(self.data_dir)
                     current = latest["accounts"].get(account["id"])
                     if current is not None:
+                        previous_error = current.get("syncError")
                         prev = current.get("review") or {}
+                        current["checkedQuotaAt"] = utc_now()
                         status = result.get("status")
+                        parsed = parse_usage_text(result.get("text") or "") if status == "ok" else None
                         if status == "needsLogin":
-                            current["review"] = {
-                                **prev,
-                                "sessionState": "needsLogin",
-                                "quotaUsed": prev.get("quotaUsed"),
-                                "quotaReset": prev.get("quotaReset"),
+                            current["syncError"] = "需要登录"
+                            current["review"] = {**prev, "sessionState": "needsLogin", "updatedAt": utc_now()}
+                            needs_login += 1
+                        elif parsed is not None:
+                            last_parsed = parsed
+                            review_entry = {
+                                "sessionState": "signedIn",
+                                "quotaUsed": parsed["quotaUsed"],
+                                "quotaReset": parsed["quotaReset"],
                                 "reviewAt": prev.get("reviewAt"),
                                 "updatedAt": utc_now(),
                             }
-                            needs_login += 1
-                        elif status == "ok":
-                            parsed = parse_usage_text(result.get("text") or "")
-                            if parsed is not None:
-                                last_parsed = parsed
-                                review_entry = {
-                                    "sessionState": "signedIn",
-                                    "quotaUsed": parsed["quotaUsed"],
-                                    "quotaReset": (parsed["quotaReset"] if parsed["quotaReset"] is not None
-                                                   else prev.get("quotaReset")),
-                                    "reviewAt": prev.get("reviewAt"),
-                                    "updatedAt": utc_now(),
-                                }
-                                plan_name = parsed.get("planName") or prev.get("planName")
-                                if plan_name:
-                                    review_entry["planName"] = plan_name
-                                has_extra = any(
-                                    parsed.get(key) is not None
-                                    for key in ("extraTokens", "extraUsed", "extraRemaining")
-                                )
-                                if has_extra:
-                                    if parsed.get("extraTokens"):
-                                        review_entry["extraTokens"] = parsed["extraTokens"]
-                                    if parsed.get("extraUsed") is not None:
-                                        review_entry["extraUsed"] = parsed["extraUsed"]
-                                    if parsed.get("extraRemaining"):
-                                        review_entry["extraRemaining"] = parsed["extraRemaining"]
-                                    if parsed.get("extraNeverExpires"):
-                                        review_entry["extraNeverExpires"] = True
-                                else:
-                                    for key in ("extraTokens", "extraUsed", "extraRemaining", "extraNeverExpires"):
-                                        if prev.get(key) is not None and prev.get(key) != "":
-                                            review_entry[key] = prev[key]
-                                current["review"] = review_entry
-                                updated += 1
-                            else:
-                                current["review"] = {
-                                    **prev,
-                                    "sessionState": "signedIn",
-                                    "quotaUsed": prev.get("quotaUsed"),
-                                    "quotaReset": prev.get("quotaReset"),
-                                    "reviewAt": prev.get("reviewAt"),
-                                    "updatedAt": utc_now(),
-                                }
-                                partial += 1
+                            plan_name = parsed.get("planName") or prev.get("planName")
+                            if plan_name:
+                                review_entry["planName"] = plan_name
+                            has_extra = any(
+                                parsed.get(key) is not None
+                                for key in ("extraTokens", "extraUsed", "extraRemaining")
+                            )
+                            if has_extra:
+                                if parsed.get("extraTokens"):
+                                    review_entry["extraTokens"] = parsed["extraTokens"]
+                                if parsed.get("extraUsed") is not None:
+                                    review_entry["extraUsed"] = parsed["extraUsed"]
+                                if parsed.get("extraRemaining"):
+                                    review_entry["extraRemaining"] = parsed["extraRemaining"]
+                                if parsed.get("extraNeverExpires"):
+                                    review_entry["extraNeverExpires"] = True
+                            current["syncedQuotaAt"] = current["checkedQuotaAt"]
+                            current.pop("syncError", None)
+                            current["review"] = review_entry
+                            if (self.notify and prev.get("quotaUsed") == 100 and parsed["quotaUsed"] < 100):
+                                self.notify("有账号的周额度已恢复，打开工作台查看。")
+                            updated += 1
                         else:
-                            host = urlsplit(result.get("url") or "").hostname or ""
-                            if host == "muse.ai" or (host.endswith(".muse.ai") and host != "auth.muse.ai"):
-                                current["review"] = {
-                                    **prev,
-                                    "sessionState": "signedIn",
-                                    "quotaUsed": prev.get("quotaUsed"),
-                                    "quotaReset": prev.get("quotaReset"),
-                                    "reviewAt": prev.get("reviewAt"),
-                                    "updatedAt": utc_now(),
-                                }
-                                partial += 1
-                            else:
+                            stage = result.get("stage")
+                            reason = {
+                                "loading": "额度页面加载超时",
+                                "settings": "未找到设置入口",
+                                "opening": "设置面板未打开",
+                                "panel": "未找到用量内容",
+                                "missingTab": "设置中未加载用量选项",
+                            }.get(stage, "未定位到用量面板")
+                            if status == "ok":
+                                reason = "额度格式无法解析"
+                            current["syncError"] = reason
+                            if stage == "loading":
                                 failed += 1
+                            else:
+                                partial += 1
+                        dashboard.record_result(latest, current, previous_error, prev.get("quotaUsed"))
                         self._save(latest)
                     if self.quota_progress is not None:
                         self.quota_progress = {**self.quota_progress, "done": index + 1}
@@ -1023,8 +1402,9 @@ class Workspace:
                 notice = f"已更新「{target_name}」{plan}：周额度已用 {last_parsed['quotaUsed']}%{extra_part}。"
             elif needs_login:
                 notice = f"「{target_name}」当前未登录，请先打开账号登录。"
-            elif partial:
-                notice = f"「{target_name}」已登录，但未自动定位到设置里的用量面板，请手动点开核对。"
+            elif partial or (failed and current and current.get("syncError")):
+                reason = current["syncError"]
+                notice = f"「{target_name}」{reason}，请打开账号核对设置中的用量。"
             else:
                 notice = f"未能读取「{target_name}」的额度页面，请确认网络或打开账号查看。"
         else:
@@ -1034,7 +1414,7 @@ class Workspace:
             if needs_login:
                 parts.append(f"需登录 {needs_login} 个")
             if partial:
-                parts.append(f"未定位用量页 {partial} 个")
+                parts.append(f"未读到额度 {partial} 个")
             if failed:
                 parts.append(f"失败 {failed} 个")
             if not parts:
@@ -1142,11 +1522,14 @@ class Workspace:
     def _check_proxy(self, payload):
         return self._check_proxies(payload["id"])
 
-    def _check_proxies(self, only=None):
+    def _check_proxies(self, only=None, ids=None):
         with self.lock:
             workspace = load(self.data_dir)
             clash = workspace.get("clash")
             candidates = [workspace["proxies"][only]] if only else list(workspace["proxies"].values())
+            if ids is not None:
+                selected = set(ids)
+                candidates = [proxy for proxy in candidates if proxy["id"] in selected]
             candidates = [proxy for proxy in candidates if not proxy.get("unavailable")]
         if not candidates:
             raise ValueError("没有可检测的代理。")
@@ -1243,6 +1626,9 @@ class Workspace:
         workspace = load(self.data_dir)
         existing = workspace.get("ui") if isinstance(workspace.get("ui"), dict) else {}
         ui = dict(existing)
+        for key in ("autoQuota", "autoUpdate", "compact", "guided"):
+            if key in payload and type(payload[key]) is bool:
+                ui[key] = payload[key]
         if "theme" in payload:
             theme = payload["theme"]
             if theme not in {"system", "light", "dark"}:
@@ -1260,10 +1646,19 @@ class Workspace:
             if account_view not in {"grid", "list"}:
                 raise ValueError("无效的账号视图设置。")
             ui["accountView"] = account_view
-        if "singleAccountMode" in payload:
+        if "performanceMode" in payload:
+            mode = payload["performanceMode"]
+            if mode not in ("eco", "balanced", "performance"):
+                raise ValueError("无效的性能模式。")
+            ui["performanceMode"] = mode
+            ui["singleAccountMode"] = mode == "eco"
+            if self._account_views:
+                self._account_views.set_performance_mode(mode)
+        elif "singleAccountMode" in payload:
             single = payload["singleAccountMode"]
             if type(single) is not bool:
                 raise ValueError("无效的省内存模式设置。")
+            ui["performanceMode"] = "eco" if single else "balanced"
             ui["singleAccountMode"] = single
             if self._account_views is not None and hasattr(self._account_views, "set_single_account_mode"):
                 self._account_views.set_single_account_mode(single)

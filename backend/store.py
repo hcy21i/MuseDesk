@@ -49,7 +49,13 @@ def write_bytes(path, data):
 
 
 def load(data_dir):
-    workspace = read_json(data_dir / "workspace.json", {"accounts": {}, "proxies": {}, "browsers": {}})
+    config = data_dir / "workspace.json"
+    if not config.exists() and any((data_dir / name).exists() for name in ("profiles", "backups", "runtime/session.json")):
+        raise ValueError("工作区配置文件缺失，请从备份恢复。")
+    workspace = read_json(config, {"accounts": {}, "proxies": {}, "browsers": {}})
+    if not isinstance(workspace, dict) or not all(isinstance(workspace.get(key), dict)
+                                                  for key in ("accounts", "proxies", "browsers")):
+        raise ValueError("工作区配置格式错误，请从备份恢复。")
     return normalize_clash(discard_legacy_cli_settings(workspace))
 
 

@@ -20,7 +20,8 @@ const featured = [
 
 const stars = new Intl.NumberFormat('zh-CN', { notation: 'compact', maximumFractionDigits: 1 })
 
-export function SkillCommunity({ loadRepos, openSource, useSkill, busy }: {
+export function SkillCommunity({ favorite, loadRepos, openSource, useSkill, busy }: {
+  favorite: (name: string, url: string) => React.ReactNode
   loadRepos: (keyword: string) => Promise<CommunityRepo[]>
   openSource: (url: string) => void
   useSkill: (name: string, url: string) => void
@@ -83,7 +84,7 @@ export function SkillCommunity({ loadRepos, openSource, useSkill, busy }: {
               <span className="pill muted">{skill.category}</span>
             </div>
             <p className="skill-preview">{skill.description}</p>
-            <div className="community-card-actions">
+            <div className="community-card-actions">{favorite(skill.name, url)}
               <button type="button" className="button sm action" disabled={busy} aria-label={`在 Muse 中使用 ${skill.name}`}
                 onClick={() => useSkill(skill.name, url)}>在 Muse 中使用</button>
               <button type="button" className="button sm" disabled={busy} aria-label={`查看 Skill ${skill.name}`}

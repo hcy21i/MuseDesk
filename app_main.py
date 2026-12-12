@@ -1,5 +1,5 @@
 from ctypes import windll
-import hashlib
+import os
 from pathlib import Path
 import sys
 
@@ -11,7 +11,9 @@ import winerror
 from backend.account_views import AccountViews
 from backend.browser import serve_browser
 from backend.clash import verge_homes
-from backend.store import ASSETS, ROOT, load
+from backend import continuity, updates, window_layout
+from backend.store import ASSETS, DATA, FROZEN, ROOT, load, write_json
+from backend.desktop import register_launcher
 from backend.tray import start_tray
 from backend.window_theme import DARK_BG, LIGHT_BG, resolve_dark_mode
 from backend.workspace import Workspace
@@ -25,20 +27,38 @@ def main():
     if not index.is_file():
         windll.user32.MessageBoxW(0, "请先运行 pnpm --dir frontend build。", "Muse Desk", 0x10)
         return
-    workspace_id = hashlib.sha256(str(ROOT).lower().encode()).hexdigest()[:24]
+    def choose_previous(path):
+        answer = windll.user32.MessageBoxW(
+            0, f"检测到旧工作区，是否继续使用原数据目录？\n{path}\n\n是：继续使用。否：跳过。取消：退出。", "Muse Desk", 0x23)
+        if answer == 2:
+            raise SystemExit
+        return answer == 6
+
+    registry = Path(os.environ["LOCALAPPDATA"]) / "MuseDesk" / "workspace-location.json"
+    data_dir = continuity.select_data(ROOT, registry, choose_previous) if FROZEN else DATA
+    workspace_id = continuity.workspace_key(data_dir.parent)
     mutex = win32event.CreateMutex(None, False, f"Local\\MuseDesk-{workspace_id}")
+    stop_launcher = None
     tray = None
     account_views = None
     try:
         if win32api.GetLastError() == winerror.ERROR_ALREADY_EXISTS:
             windll.user32.MessageBoxW(0, "Muse Desk 已经打开，请从任务栏或系统托盘打开。", "Muse Desk", 0x40)
             return
+        continuity.start_log(data_dir)
+        interrupted = continuity.begin_session(data_dir, updates.VERSION)
+        if FROZEN and (data_dir / "workspace.json").is_file():
+            write_json(registry, {"directory": str(data_dir)})
+
         def choose_backup(name):
             paths = window.create_file_dialog(
                 webview.FileDialog.SAVE if name else webview.FileDialog.OPEN,
                 save_filename=name or "", file_types=("Muse Desk backup (*.musedesk)",),
             )
             return Path(paths[0]) if paths else None
+
+        def choose_files():
+            return window.create_file_dialog(webview.FileDialog.OPEN, allow_multiple=True) or []
 
         def choose_context():
             paths = window.create_file_dialog(
@@ -79,15 +99,21 @@ def main():
             return Path(paths[0]) if paths else None
 
         workspace = Workspace(
+            data_dir=data_dir,
+            choose_destination=choose_skill_folder,
             choose_backup=choose_backup,
             hide_window=hide_to_tray,
             choose_clash_file=choose_clash_file,
-            choose_context=choose_context,
+            choose_context=choose_context, choose_files=choose_files,
             choose_skill_files=choose_skill_files,
             choose_skill_folder=choose_skill_folder,
             choose_skill_export=choose_skill_export,
         )
-        saved_ui = load(workspace.data_dir).get("ui") or {}
+        workspace.interrupted = interrupted
+        try:
+            saved_ui = load(workspace.data_dir).get("ui") or {}
+        except (ValueError, KeyError, TypeError, AttributeError):
+            saved_ui = {}  # Allow recovery from a damaged workspace in the desktop UI.
         initial_theme = saved_ui.get("theme") if saved_ui.get("theme") in {"system", "light", "dark"} else "system"
         initial_dark = resolve_dark_mode(initial_theme)
         window = webview.create_window(
@@ -98,12 +124,29 @@ def main():
         window.expose(workspace.dispatch)
         account_views = AccountViews(window, workspace.data_dir)
         account_views.rail_collapsed = bool(saved_ui.get("railCollapsed", True))
-        account_views.single_account_mode = saved_ui.get("singleAccountMode") is True
+        account_views.performance_mode = window_layout.performance_mode(saved_ui)
+        account_views.single_account_mode = account_views.performance_mode == "eco"
         account_views.dark = initial_dark
         workspace._account_views = account_views
         def init_tray():
-            nonlocal tray
-            tray = start_tray(window, lambda *_: window.destroy())
+            nonlocal tray, stop_launcher
+
+            def command(key):
+                window.show()
+                window.restore()
+                account_views.dispatch_command(key)
+
+            def notify(message):
+                if tray and tray.visible:
+                    try:
+                        tray.notify(message, "Muse Desk")
+                    except (OSError, NotImplementedError):
+                        pass
+
+            tray = start_tray(window, lambda *_: window.destroy(), command)
+            workspace.notify = account_views.notify = notify
+            stop_launcher = register_launcher(lambda: command("k"))
+            workspace.launcher_available = stop_launcher is not None
             account_views.bind_main_shortcuts()
             account_views.set_theme(initial_theme)
 
@@ -114,7 +157,11 @@ def main():
             private_mode=True,
             icon=str(ico_path) if ico_path.is_file() else None,
         )
+        if not workspace.pending_changes and window.events.loaded.is_set():
+            continuity.end_session(data_dir, updates.VERSION)
     finally:
+        if stop_launcher:
+            stop_launcher()
         if account_views:
             account_views.shutdown()
         if tray is not None:
@@ -123,4 +170,12 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as error:
+        continuity.log.error("startup or shutdown failure type=%s", type(error).__name__)
+        if "--browser-worker" in sys.argv:
+            raise
+        message = str(error) if isinstance(error, ValueError) else "请检查数据目录权限、可用空间及 WebView2 环境。"
+        windll.user32.MessageBoxW(0, f"Muse Desk 运行失败。{message}", "Muse Desk", 0x10)
+        sys.exit(1)

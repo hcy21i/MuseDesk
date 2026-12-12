@@ -6,6 +6,10 @@ from time import monotonic, sleep
 from urllib.parse import urlsplit
 
 from backend.browser import MUSE_URL
+from backend.desktop import capture_region
+from backend.store import read_json, write_json
+from backend.continuity import log
+from backend.window_layout import screens, tiles, fit
 from backend.clash import SharedMihomo
 from backend.proxy import proxy_port
 from backend.quota_parser import CLOSE_SETTINGS_JS, QUOTA_PROBE_JS
@@ -17,6 +21,37 @@ MAX_WARM_SESSIONS = 2
 EVICT_IDLE_SECONDS = 90
 TOP_PANEL_HEIGHT = 192
 TOP_BAR_HEIGHT = 42
+
+REPLY_JS = r"""(() => {
+  if (location.protocol !== "https:" || !/^(?:www\.)?muse\.ai$/.test(location.hostname)) return null;
+  const buttons = [...document.querySelectorAll('button, [role="button"]')];
+  const running = buttons.some(el => el.getClientRects().length &&
+    /^(stop generating|stop response|停止生成|停止回复|停止回答)$/i.test((el.getAttribute('aria-label') || el.title || el.innerText || '').trim()));
+  return running ? "generating" : document.querySelector('textarea, [contenteditable="true"]') ? "idle" : null;
+})()"""
+
+PASTE_IMAGE_JS = r"""
+if (location.protocol !== 'https:' || !/^(?:www\.)?muse\.ai$/.test(location.hostname)) return 'unavailable';
+const input = [...document.querySelectorAll('textarea, [contenteditable="true"]')].find(el =>
+  el.getClientRects().length && !el.disabled && !el.readOnly && el.getAttribute('role') !== 'searchbox' &&
+  !el.closest('[role="dialog"], [aria-hidden="true"]'));
+if (!input) return 'unavailable';
+input.focus();
+const bytes = Uint8Array.from(atob(png), c => c.charCodeAt(0));
+const data = new DataTransfer();
+data.items.add(new File([bytes], 'screenshot.png', {type:'image/png'}));
+const paste = new ClipboardEvent('paste', {clipboardData:data, bubbles:true, cancelable:true});
+return input.dispatchEvent(paste) ? 'unconfirmed' : 'accepted';
+"""
+
+
+def track_reply(session, state):
+    if state == "generating":
+        session["generating"] = True
+    elif state == "idle":
+        return session.pop("generating", False)
+    return False
+
 
 UNSENT_WORK_JS = r"""(() => {
     if (!/^(?:www\.)?muse\.ai$/.test(location.hostname)) return false;
@@ -56,10 +91,25 @@ class AccountViews:
         self.data_dir = data_dir
         self.sessions = {}
         self.active = None
+        self.locked = False
+        self.notify = None
         self.panel = None
         self.probe_host = None
         self.rail_collapsed = True
         self.single_account_mode = False
+        self.performance_mode = "balanced"
+        self.layout_path = Path(data_dir) / "window-layout.json" if data_dir else None
+        try:
+            self.positions = read_json(self.layout_path, {}) if self.layout_path else {}
+        except ValueError:
+            self.positions = {}
+        if not isinstance(self.positions, dict):
+            self.positions = {}
+        self.previous_active = self.positions.pop("_active", None)
+        self.positions = {key: item for key, item in self.positions.items()
+                          if isinstance(item, dict) and isinstance(item.get("bounds"), list)
+                          and len(item["bounds"]) == 4 and all(type(i) is int for i in item["bounds"])}
+        self.previous_windows = [key for key, item in self.positions.items() if item.get("open")]
         self._main_low = None
         self.dark = False
         self.mihomo = SharedMihomo()
@@ -70,6 +120,8 @@ class AccountViews:
             def apply():
                 apply_form_theme(self.window.native, self.dark)
                 for session in self.sessions.values():
+                    if floating := session.get("window"):
+                        apply_form_theme(floating, self.dark)
                     for popup in session.get("popups", ()):
                         apply_form_theme(popup, self.dark)
 
@@ -81,8 +133,12 @@ class AccountViews:
             self._invoke(self._layout)
 
     def set_single_account_mode(self, enabled):
+        self.set_performance_mode("eco" if enabled else "balanced")
+
+    def set_performance_mode(self, mode):
         def apply():
-            self.single_account_mode = enabled
+            self.performance_mode = mode
+            self.single_account_mode = mode == "eco"
             self._suspend_background()
         self._invoke(apply)
 
@@ -125,6 +181,32 @@ class AccountViews:
         self.timer.Interval = 10_000
         self.timer.Tick += self._suspend_idle
         self.timer.Start()
+        self.reply_timer = Timer()
+        self.reply_timer.Interval = 1200
+        self.reply_timer.Tick += self._poll_replies
+        self.reply_timer.Start()
+
+    def _poll_replies(self, *_):
+        for identifier, session in list(self.sessions.items()):
+            if session.get("suspended") or session.get("quota_probe"):
+                continue
+            core = session["view"].CoreWebView2
+            if core is None:
+                continue
+            task = session.get("reply_task")
+            if task is not None:
+                if not task.IsCompleted:
+                    continue
+                session.pop("reply_task", None)
+                if not task.IsFaulted and not task.IsCanceled:
+                    if track_reply(session, json.loads(task.Result)):
+                        session["unread"] = identifier != self.active
+                        if self.notify:
+                            self.notify("Muse 回复已结束，打开工作台查看。")
+                        self.dispatch_command("status")
+            if identifier == self.active or session.get("window") or session.get("generating"):
+                session["reply_task"] = core.ExecuteScriptAsync(REPLY_JS)
+
 
     def _suspend_idle(self, *_):
         return self._suspend_background()
@@ -134,16 +216,17 @@ class AccountViews:
 
     def _suspend_background(self, force=False):
         now = monotonic()
-        threshold = now - IDLE_SECONDS
-        evict_threshold = now - EVICT_IDLE_SECONDS
+        fast = self.performance_mode == "performance"
+        threshold = now - (180 if fast else IDLE_SECONDS)
+        evict_threshold = now - (900 if fast else EVICT_IDLE_SECONDS)
         recent = sorted(
-            ((identifier, session) for identifier, session in self.sessions.items() if identifier != self.active),
+            ((identifier, session) for identifier, session in self.sessions.items() if identifier != self.active and not session.get("window")),
             key=lambda item: item[1]["last_shown"], reverse=True,
         )
-        keep = 0 if self.single_account_mode else MAX_WARM_SESSIONS - 1
+        keep = 0 if self.single_account_mode else (5 if fast else MAX_WARM_SESSIONS - 1)
         evicted_routes = []
         for index, (identifier, session) in enumerate(recent):
-            if session.get("quota_probe") or session["popups"] or self._has_unsent_work(session):
+            if session.get("quota_probe") or session.get("generating") or session["popups"] or self._has_unsent_work(session):
                 continue
             view = session["view"]
             core = view.CoreWebView2
@@ -196,6 +279,9 @@ class AccountViews:
         for popup in list(session["popups"]):
             popup.Close()
         session["view"].Dispose()
+        if floating := session.pop("window", None):
+            self._remember(identifier, floating, False)
+            floating.Dispose()
         return session.get("route")
 
     def close_others(self):
@@ -203,7 +289,7 @@ class AccountViews:
 
         def dispose_all():
             for identifier in list(self.sessions):
-                if identifier == self.active:
+                if identifier == self.active or self.sessions[identifier].get("window"):
                     continue
                 session = self.sessions[identifier]
                 if session.get("popups") or session.get("quota_probe"):
@@ -227,15 +313,125 @@ class AccountViews:
             # Older runtimes can still use the existing suspend/resume path.
             pass
 
+    def _remember(self, identifier, form, opened=True):
+        from System.Windows.Forms import Screen, FormWindowState
+        rect = form.Bounds if form.WindowState == FormWindowState.Normal else form.RestoreBounds
+        entry = {"bounds": [rect.X, rect.Y, rect.Width, rect.Height],
+                 "screen": str(Screen.FromRectangle(rect).DeviceName),
+                 "top": bool(form.TopMost), "open": opened}
+        if self.positions.get(identifier) != entry:
+            self.positions[identifier] = entry
+            self._save_positions()
+
+    def _save_positions(self):
+        if self.layout_path:
+            try:
+                write_json(self.layout_path, {**self.positions, "_active": self.active})
+            except OSError:
+                log.warning("window layout write failed")
+
+    def arrange(self, ids, display):
+        def apply():
+            available = screens()
+            screen = next((s for s in available if s["id"] == display), available[0])
+            from System.Windows.Forms import FormWindowState
+            for key, bounds in zip(ids, tiles(screen["area"], len(ids))):
+                form = self.sessions[key]["window"]
+                form.WindowState = FormWindowState.Normal
+                form.SetBounds(*bounds)
+                form.BringToFront()
+                self._remember(key, form)
+        self._invoke(apply)
+
+    def pin_window(self, identifier, enabled):
+        def apply():
+            form = self.sessions[identifier]["window"]
+            form.TopMost = enabled
+            self._remember(identifier, form)
+        self._invoke(apply)
+
+    def detach(self, identifier, name):
+        from System.Windows.Forms import Form, CloseReason, FormWindowState, FormStartPosition
+
+        def move():
+            session = self.sessions[identifier]
+            if floating := session.get("window"):
+                floating.WindowState = FormWindowState.Normal
+                floating.Activate()
+                return
+            self._show(identifier)
+            floating = Form()
+            floating.Text = f"{name} · Muse Desk"
+            saved = self.positions.get(identifier, {})
+            available = screens()
+            screen = next((s for s in available if s["id"] == saved.get("screen")), available[0])
+            left, top, width, height = screen["area"]
+            default = (left + (width - 900) // 2, top + (height - 720) // 2, 900, 720)
+            floating.StartPosition = FormStartPosition.Manual
+            floating.SetBounds(*fit(saved.get("bounds", default), screen["area"]))
+            floating.TopMost = bool(saved.get("top"))
+            floating.Icon = self.window.native.Icon
+
+            def closing(_, event):
+                if event.CloseReason == CloseReason.UserClosing and session.get("window"):
+                    event.Cancel = True
+                    if not self.locked:
+                        self._remember(identifier, floating, False)
+                        self._dock(session)
+                        core = session["view"].CoreWebView2
+                        try:
+                            session["unsent_work_check"] = core.ExecuteScriptAsync(UNSENT_WORK_JS)
+                            session["reply_task"] = core.ExecuteScriptAsync(REPLY_JS)
+                        except Exception:
+                            session["unsent_work"] = True
+                        session["view"].Hide()
+                        session["hidden_at"] = monotonic()
+                        self.dispatch_command("status")
+
+            floating.FormClosing += closing
+            floating.ResizeEnd += lambda *_: self._remember(identifier, floating)
+            floating.Controls.Add(session["view"])
+            session["window"] = floating
+            self.active = None
+            self._layout()
+            self._update_main_memory_target()
+            floating.Show()
+            self._remember(identifier, floating)
+            apply_form_theme(floating, self.dark)
+        self._invoke(move)
+
+    def _dock(self, session):
+        if floating := session.pop("window", None):
+            self.panel.Controls.Add(session["view"])
+            floating.Dispose()
+
+    def set_locked(self, locked):
+        def apply():
+            self.locked = locked
+            if locked and self.active:
+                self._show(None)
+            for session in self.sessions.values():
+                for form in [session.get("window"), *session["popups"]]:
+                    if form is not None:
+                        form.Hide() if locked else form.Show()
+        self._invoke(apply)
+
     def _show(self, identifier):
+        if identifier is not None:
+            if floating := self.sessions[identifier].get("window"):
+                self._remember(identifier, floating, False)
+                self._dock(self.sessions[identifier])
         previous = self.active
         self.active = identifier
+        if identifier is not None:
+            self.sessions[identifier]["unread"] = False
         now = monotonic()
         if previous is not None and previous != identifier:
             session = self.sessions[previous]
             core = session["view"].CoreWebView2
             try:
                 session["unsent_work_check"] = core.ExecuteScriptAsync(UNSENT_WORK_JS)
+                session["reply_task"] = core.ExecuteScriptAsync(REPLY_JS)
             except Exception:
                 session["unsent_work"] = True
             session["view"].Hide()
@@ -266,20 +462,24 @@ class AccountViews:
                 self._main_low = low
 
     def _shortcut_key(self, _, event):
-        from System import Action
         from System.Windows.Forms import Keys
 
         if not event.Control or event.Alt or event.Shift:
             return
         code = int(event.KeyCode)
-        if code not in (int(Keys.B), int(Keys.K)) and not int(Keys.D1) <= code <= int(Keys.D9):
+        if code not in (int(Keys.B), int(Keys.K), int(Keys.Oemtilde)) and not int(Keys.D1) <= code <= int(Keys.D9):
             return
         event.Handled = True
-        key = chr(code).lower()
+        key = "previous" if code == int(Keys.Oemtilde) else chr(code).lower()
+        self.dispatch_command(key)
+
+    def dispatch_command(self, key):
+        from System import Action
         form = self.window.native
 
         def dispatch():
             if key == "k":
+                form.Activate()
                 form.webview.Focus()
             form.webview.CoreWebView2.ExecuteScriptAsync(
                 f"window.dispatchEvent(new CustomEvent('musedeskshortcut', {{detail: {json.dumps(key)}}}))"
@@ -384,6 +584,7 @@ class AccountViews:
         def poll_usage(get_core, opened=None, allow_nav_retry=False):
             started = monotonic()
             deadline = started + timeout
+            stage = "loading"
             last_url = ""
             last_clicked = []
             last_opened = False
@@ -392,6 +593,7 @@ class AccountViews:
                 check_cancel()
                 res = self._eval_js(get_core, QUOTA_PROBE_JS)
                 if isinstance(res, dict):
+                    stage = res.get("stage", "loading")
                     last_url = res.get("url") or last_url
                     if isinstance(res.get("clicked"), list):
                         last_clicked = res["clicked"]
@@ -401,11 +603,12 @@ class AccountViews:
                             opened[0] = True
                     if res.get("status") in {"ok", "needsLogin"}:
                         return res
-                if (
-                    allow_nav_retry
-                    and not retried_nav
-                    and monotonic() - started >= 10.0
-                    and (not last_url or last_url.startswith(("about:", "chrome-error://", "edge-error://")))
+                # A partially hydrated settings dialog can lack the Usage tab entirely.
+                # Only restart the disposable probe, never a user's existing conversation.
+                elapsed = monotonic() - started
+                blank = not last_url or last_url.startswith(("about:", "chrome-error://", "edge-error://"))
+                if allow_nav_retry and not retried_nav and (
+                    (blank and elapsed >= 10.0) or elapsed >= 18.0
                 ):
                     retried_nav = True
 
@@ -420,7 +623,7 @@ class AccountViews:
                         pass
                 pause(0.45)
             return {
-                "status": "noUsage",
+                "status": "noUsage", "stage": stage,
                 "url": last_url,
                 "openedSettings": opened[0] if opened is not None else last_opened,
                 "clicked": last_clicked,
@@ -566,6 +769,39 @@ class AccountViews:
         view.CoreWebView2InitializationCompleted += initialized
         view.EnsureCoreWebView2Async(None)
 
+    def copy_file(self, path):
+        from System.Collections.Specialized import StringCollection
+        from System.Windows.Forms import Clipboard
+        def copy():
+            paths = StringCollection()
+            paths.Add(path)
+            Clipboard.SetFileDropList(paths)
+        self._invoke(copy)
+
+    def bookmark(self):
+        identifier = self.active
+        if not identifier:
+            raise ValueError("请先打开对话。")
+        result = self._eval_js(lambda: self.sessions[identifier]["view"].CoreWebView2,
+                               "({url: location.href, title: document.title})")
+        if not result or self.active != identifier:
+            raise ValueError("未能读取当前对话。")
+        return result
+
+    def has_draft(self, identifier):
+        def core():
+            view = self.sessions.get(identifier, {}).get("view")
+            if view is not None:
+                return view.CoreWebView2
+            return None
+        return self._eval_js(core, UNSENT_WORK_JS) is not False
+
+    def visit_bookmark(self, identifier, url):
+        def visit():
+            if self.active == identifier:
+                self.sessions[identifier]["view"].CoreWebView2.Navigate(url)
+        self._invoke(visit)
+
     def selected_text(self):
         task = None
 
@@ -582,6 +818,26 @@ class AccountViews:
             raise ValueError("读取选中文字超时，请重试。")
         text = json.loads(task.Result)
         return text if isinstance(text, str) else ""
+
+    def screenshot(self, identifier):
+        if self.active != identifier or identifier not in self.sessions:
+            raise ValueError("请先打开目标账号。")
+        image = []
+        self._invoke(lambda: image.append(capture_region()))
+        if not image or not image[0]:
+            return ""
+        session = self.sessions.get(identifier)
+        def core():
+            if session and self.active == identifier and self.sessions.get(identifier) is session:
+                return session["view"].CoreWebView2
+            return None
+        script = "(() => {const png=" + json.dumps(image[0]) + ";" + PASTE_IMAGE_JS + "})()"
+        result = self._eval_js(core, script)
+        if result == "accepted":
+            return "截图已交给输入框，请检查附件后再发送。"
+        if result == "unconfirmed":
+            raise ValueError("页面未确认接收图片，请检查输入框，必要时手动粘贴。")
+        raise ValueError("未找到当前账号的对话输入框，请打开对话后重试。")
 
     def fill_skill_draft(self, identifier, text):
         def get_core():
@@ -644,6 +900,11 @@ class AccountViews:
             if scheme not in {"https", "http", "about"}:
                 args.Cancel = True
 
+        def reset_reply(*_):
+            state.pop("reply_task", None)
+            state.pop("generating", None)
+
+        core.NavigationStarting += reset_reply
         core.NavigationStarting += navigate
         core.NewWindowRequested += lambda sender, args: self._popup(sender, args, state)
 
@@ -652,6 +913,9 @@ class AccountViews:
         from System.Windows.Forms import DockStyle, Form, FormStartPosition
 
         if urlsplit(str(args.Uri)).scheme not in {"https", "http", "about", ""}:
+            args.Handled = True
+            return
+        if self.locked:
             args.Handled = True
             return
         deferred = args.GetDeferral()
@@ -742,6 +1006,11 @@ class AccountViews:
 
     def shutdown(self):
         # The WinForms message loop has exited and already disposed the controls.
+        if self.positions or self.active or self.previous_active:
+            self._save_positions()
+        for timer in (getattr(self, "timer", None), getattr(self, "reply_timer", None)):
+            if timer is not None:
+                timer.Dispose()
         for session in self.sessions.values():
             session["route"].__exit__(None, None, None)
         self.sessions.clear()

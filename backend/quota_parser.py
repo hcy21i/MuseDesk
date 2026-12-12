@@ -133,7 +133,7 @@ def parse_usage_text(text: str, now: datetime | None = None) -> dict | None:
         return None
     lines = [
         re.sub(r"[ \t]+", " ", line).strip()
-        for line in text.replace("\r\n", "\n").replace("\r", "\n").replace("\xa0", " ").split("\n")
+        for line in text.replace("％", "%").replace("\r\n", "\n").replace("\r", "\n").replace("\xa0", " ").split("\n")
     ]
     normalized = "\n".join(line for line in lines if line)
     if not normalized:
@@ -218,7 +218,6 @@ QUOTA_PROBE_JS = r"""(() => {
     lastClick: 0,
     dialogOpenedAt: 0,
     openedSettings: false,
-    clickedUsage: false,
     clicked: [],
     tried: new WeakMap(),
   });
@@ -256,14 +255,14 @@ QUOTA_PROBE_JS = r"""(() => {
     return { status: "needsLogin", url: href };
   }
 
-  const markerRegex = /(weekly limit resets|additional tokens|top-up|(?:free|pro|plus|power|max|maximum|team|enterprise|starter|basic|standard)\s+plan|免费版|免费套餐|免费计划|专业版|专业套餐|进阶版|旗舰版|团队版|企业版|基础版|每周限额|每周用量|每周额度|周限额|周额度|本周已用|本周用量|额外的使用额度|额外代币|额外额度|额外用量|从不过期|永不过期|词元)/i;
+  const markerRegex = /(weekly usage|weekly limit|additional tokens|top-up|(?:free|pro|plus|power|max|maximum|team|enterprise|starter|basic|standard)\s+plan|免费版|免费套餐|免费计划|专业版|专业套餐|进阶版|旗舰版|团队版|企业版|基础版|每周限额|每周用量|每周额度|周限额|周额度|本周已用|本周用量|额外的使用额度|额外代币|额外额度|额外用量|从不过期|永不过期|词元)/i;
   const pctRegex = /(\d+(?:\.\d+)?)\s*%\s*(?:used|left|remaining)|(?:已用|已使用|使用|剩余|可用)\s*(\d+(?:\.\d+)?)\s*%|(\d+(?:\.\d+)?)\s*%\s*(?:已用|已使用|剩余|可用)/i;
 
   const extractUsageText = (root) => {
     if (!root) return null;
-    const txt = root.innerText || "";
+    const txt = (root.innerText || "").replace(/％/g, "%");
     if (!markerRegex.test(txt)) return null;
-    if (pctRegex.test(txt)) return txt;
+    if (pctRegex.test(txt) || /(?:weekly (?:limit|usage)|每周(?:限额|用量|额度)|本周用量)[^\d%]{0,24}\d+(?:\.\d+)?\s*%/i.test(txt)) return txt;
     const pb = root.querySelector('[role="progressbar"][aria-valuenow]');
     if (pb && isVisible(pb)) {
       const val = Number(pb.getAttribute("aria-valuenow"));
@@ -281,16 +280,28 @@ QUOTA_PROBE_JS = r"""(() => {
     document.querySelectorAll('[role="menu"], [data-radix-popper-content-wrapper]')
   ).filter(isVisible);
 
-  const settingsLabel = /^(?:settings|preferences|usage|偏好设置|设置|使用情况|用量)$/i;
-  for (const panel of [...dialogs, ...menus]) {
-    const label = panel.getAttribute("aria-label") || "";
-    if (!settingsLabel.test(label.trim()) && !(panel.innerText || "").split("\n").some((line) => settingsLabel.test(line.trim()))) continue;
+  const settingsLabel = /^(?:account settings|settings|preferences|usage(?: & limits)?|偏好设置|设置|账户设置|账号设置|使用情况|使用量|额度用量|用量(?:与限额)?)(?:\s*[:：])?$/i;
+  const isSettings = panel => settingsLabel.test((panel.getAttribute("aria-label") || "").trim()) ||
+    (panel.innerText || "").split("\n").some(line => settingsLabel.test(line.trim()));
+  const panels = [...dialogs, ...menus].filter(isSettings);
+  // The settings shell can appear before the subscription-dependent tabs load.
+  const shellOnly = dialogs.some(d => isSettings(d) && /通用|general/i.test(d.innerText || "") &&
+    !/用量|使用情况|使用量|额度|usage|quota/i.test(d.innerText || ""));
+  const settingsPage = /^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?(settings|usage|billing)(?:\/|$)/i.test(location.pathname);
+  const pending = () => ({
+    status: "pending", url: href, openedSettings: state.openedSettings, clicked: state.clicked,
+    stage: document.readyState === "loading" || (!bodyText.trim() && !panels.length) ? "loading" :
+      shellOnly ? "missingTab" :
+      settingsPage || panels.some(p => dialogs.includes(p)) ? "panel" :
+      state.openedSettings ? "opening" : "settings"
+  });
+  for (const panel of panels) {
     const matched = extractUsageText(panel);
     if (matched) {
       return { status: "ok", text: matched, openedSettings: state.openedSettings, clicked: state.clicked };
     }
   }
-  if (/^\/(settings|usage|billing)(?:\/|$)/i.test(location.pathname)) {
+  if (settingsPage) {
     const page = document.querySelector('main, [role="main"]');
     const matched = extractUsageText(page);
     if (matched) {
@@ -307,7 +318,7 @@ QUOTA_PROBE_JS = r"""(() => {
   }
 
   if (document.readyState === "loading") {
-    return { status: "pending", url: href, openedSettings: state.openedSettings, clicked: state.clicked };
+    return pending();
   }
 
   const labelOf = (el) =>
@@ -354,38 +365,41 @@ QUOTA_PROBE_JS = r"""(() => {
   if (dialogs.length > 0) {
     if (!state.dialogOpenedAt) state.dialogOpenedAt = now;
     if (now - state.lastClick < 1200) {
-      return { status: "pending", url: href, openedSettings: state.openedSettings, clicked: state.clicked };
+      return pending();
     }
-    if (!state.clickedUsage && now - state.dialogOpenedAt >= 1500) {
-      const controls = dialogs
-        .flatMap((d) => clickables(d))
+    if (now - state.dialogOpenedAt >= 1500) {
+      const controls = dialogs.filter(isSettings)
+        .flatMap((d) => clickables(d, 3, 3000))
         .filter((el) => el.getAttribute("aria-selected") !== "true" && !avoid.test(labelOf(el)));
-      const usageMatch = controls.find((el) => /^(usage|使用情况|用量)$/i.test(
+      const usageMatch = controls.find((el) => /^(usage|usage & limits|使用情况|使用量|用量|额度用量|用量与限额)$/i.test(
         (el.getAttribute("aria-label") || el.innerText || el.getAttribute("title") || "").trim()
       ));
       const hasUsageHeading = dialogs.some((d) => /使用情况|\busage\b/i.test(d.innerText || ""));
       const fallback = hasUsageHeading ? null : controls.find((el) => usageRegex.test(labelOf(el)));
-      if (tryClick(usageMatch || fallback)) {
-        state.clickedUsage = true;
-      }
+      tryClick(usageMatch || fallback);
     }
-    return { status: "pending", url: href, openedSettings: state.openedSettings, clicked: state.clicked };
+    return pending();
   }
 
   state.dialogOpenedAt = 0;
 
   if (menus.length > 0) {
     if (now - state.lastClick < 1000) {
-      return { status: "pending", url: href, openedSettings: state.openedSettings, clicked: state.clicked };
+      return pending();
     }
     const menuItems = menus.flatMap((m) => clickables(m, 4, 1000)).filter((el) => !avoid.test(labelOf(el)));
+    const explicitSettings = menuItems.find(el => /^(settings|preferences|偏好设置|设置|账户设置|账号设置)$/i.test(
+      (el.getAttribute("aria-label") || el.innerText || "").trim()));
+    if (tryClick(explicitSettings)) {
+      state.openedSettings = true;
+      return pending();
+    }
     const menuUsage = menuItems.find((el) => {
       const lbl = labelOf(el);
       return !/\bupgrade\b|升级/i.test(lbl) && usageRegex.test(lbl);
     });
     if (tryClick(menuUsage)) {
-      state.clickedUsage = true;
-      return { status: "pending", url: href, openedSettings: state.openedSettings, clicked: state.clicked };
+      return pending();
     }
     const menuSettings =
       menuItems.find((el) => /^(settings|preferences|account|偏好设置|设置|账户|账号)$/i.test(labelOf(el))) ||
@@ -393,11 +407,11 @@ QUOTA_PROBE_JS = r"""(() => {
     if (tryClick(menuSettings)) {
       state.openedSettings = true;
     }
-    return { status: "pending", url: href, openedSettings: state.openedSettings, clicked: state.clicked };
+    return pending();
   }
 
   if (now - state.lastClick < 1200) {
-    return { status: "pending", url: href, openedSettings: state.openedSettings, clicked: state.clicked };
+    return pending();
   }
 
   // Step B: Find explicit Settings / 偏好设置 / 设置 trigger on the page.
@@ -411,7 +425,7 @@ QUOTA_PROBE_JS = r"""(() => {
       state.openedSettings = true;
     }
     // Never fall through to Step C when an explicit Settings button already exists in the DOM.
-    return { status: "pending", url: href, openedSettings: state.openedSettings, clicked: state.clicked };
+    return pending();
   }
 
   // Step C: Open profile/menu/bottom-left rail trigger to reveal Settings.
@@ -424,6 +438,7 @@ QUOTA_PROBE_JS = r"""(() => {
     .sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom)[0];
 
   const trigger =
+    candidates.find(el => /profile|account menu|个人资料|账户菜单|账号菜单/i.test(labelOf(el))) ||
     candidates.find((el) => el.getAttribute("aria-haspopup") === "menu" || el.getAttribute("aria-haspopup") === "true") ||
     candidates.find((el) => /\b(account|profile|user|menu|more|sidebar)\b|个人|账号|菜单|更多|侧边栏/i.test(labelOf(el))) ||
     bottomLeftRail ||
@@ -431,7 +446,7 @@ QUOTA_PROBE_JS = r"""(() => {
     candidates.find((el) => el.closest("header") && el.querySelector("img, svg"));
   tryClick(trigger);
 
-  return { status: "pending", url: href, openedSettings: state.openedSettings, clicked: state.clicked };
+  return pending();
 })()"""
 
 

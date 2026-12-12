@@ -1,4 +1,5 @@
 from io import BytesIO
+import hashlib
 import json
 from pathlib import Path, PureWindowsPath
 import re
@@ -12,7 +13,7 @@ from zipfile import BadZipFile, ZipFile
 
 from backend.skills import (
     GITHUB_SOURCE_FILE, MAX_BATCH_IMPORT, MAX_BUNDLE_BYTES, MAX_BUNDLE_FILES, MAX_SKILL_BYTES,
-    RESERVED_WINDOWS, SKIP_DIRS, _safe_slug, _unique_target, skills_dir,
+    RESERVED_WINDOWS, SKIP_DIRS, _safe_slug, _unique_target, skills_dir, _validate_skill_id, _entry_file,
 )
 from backend.store import read_json, write_json
 
@@ -248,3 +249,72 @@ def _existing_sources(root):
         if isinstance(item, dict) and all(isinstance(item.get(key), str) for key in ("repo", "ref", "path")):
             sources.add((item["repo"].casefold(), item["ref"], item["path"]))
     return sources
+
+def _fingerprint(folder):
+    digest = hashlib.sha256()
+    files = {}
+    for path in sorted(folder.rglob("*")):
+        if path.is_symlink() or path.is_junction():
+            raise ValueError("技能包含链接，请手动检查。")
+        if path.is_file() and path != folder / GITHUB_SOURCE_FILE:
+            key = path.relative_to(folder).as_posix()
+            with path.open("rb") as stream:
+                files[key] = hashlib.file_digest(stream, "sha256").hexdigest()
+            digest.update(key.encode() + b"\0" + files[key].encode())
+    return digest.hexdigest(), files
+
+
+def update_bundle(data_dir, skill_id, expected=None, restore=False):
+    root = skills_dir(data_dir)
+    local = _validate_skill_id(root, skill_id)
+    if not local.is_dir():
+        raise ValueError("仅支持从 GitHub 导入的技能包。")
+    backups = data_dir / "skill-history"
+    backups.mkdir(exist_ok=True)
+    backup = backups / skill_id
+    with TemporaryDirectory(dir=backups) as temp:
+        fresh = Path(temp) / "new"
+        old = Path(temp) / "previous"
+        if restore:
+            if not backup.is_dir() or not _entry_file(backup):
+                raise ValueError("没有可恢复的上一版。")
+            fresh = backup
+        else:
+            source = read_json(local / GITHUB_SOURCE_FILE, {})
+            repo, _, ref, _ = _github_link(source.get("url", ""))
+            if repo != source.get("repo") or ref != source.get("ref"):
+                raise ValueError("Skill 来源不一致。")
+            entry = tuple(source["path"].split("/"))
+            try:
+                with ZipFile(BytesIO(_download_archive(repo, ref))) as archive:
+                    files = _archive_files(archive)
+                    if entry not in files:
+                        raise ValueError("上游已移动或删除该 Skill。")
+                    _stage_skill(archive, files, entry, fresh)
+            except BadZipFile as exc:
+                raise ValueError("无法读取 GitHub 更新包。") from exc
+            write_json(fresh / GITHUB_SOURCE_FILE, source)
+        before, left = _fingerprint(local)
+        after, right = _fingerprint(fresh)
+        token = before + after
+        changes = sorted(k for k in left.keys() | right.keys() if left.get(k) != right.get(k))
+        if not expected:
+            return {"token": token, "changes": changes, "canRestore": backup.is_dir()}
+        if token != expected:
+            raise ValueError("本地或上游内容已变化，请重新检查。")
+        if not changes:
+            return
+        local.rename(old)
+        try:
+            fresh.rename(local)
+        except OSError:
+            old.rename(local)
+            raise
+        try:
+            if backup.exists():
+                backup.rename(Path(temp) / "expired")
+            old.rename(backup)
+        except OSError:
+            local.rename(Path(temp) / "failed")
+            old.rename(local)
+            raise
