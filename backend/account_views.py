@@ -378,7 +378,7 @@ class AccountViews:
             form.SetBounds(*bounds)
             form.TopMost = pinned
             cells = {}
-            group = {"cells": cells, "columns": columns, "zoom": None, "form": form}
+            group = {"cells": cells, "columns": columns, "form": form}
 
             def paint(key, active=None):
                 panel, label = cells[key]
@@ -396,20 +396,9 @@ class AccountViews:
                     return
                 area = (0, 0, form.ClientSize.Width, form.ClientSize.Height)
                 rects = pane_bounds(area, len(cells), columns)
-                zoom = group["zoom"]
-                for key, rect in zip(cells, rects):
-                    panel, _label = cells[key]
-                    if key == zoom:
-                        rect = area
+                for (panel, _label), rect in zip(cells.values(), rects):
                     panel.SetBounds(*rect)
-                    panel.Visible = zoom is None or zoom == key
-                hint = "  ·  双击账号名恢复分屏" if zoom else "  ·  双击账号名放大"
-                form.Text = f"Muse Desk  ·  {len(cells)} 个账号" + (hint if len(cells) > 1 else "")
-
-            def zoom_pane(key):
-                group["zoom"] = None if group["zoom"] == key or len(cells) < 2 else key
-                layout()
-                self.sessions[key]["view"].Focus()
+                form.Text = f"Muse Desk  ·  {len(cells)} 个账号"
 
             def remember(*_):
                 changed = [self._remember(key, form, flush=False) for key in cells]
@@ -425,7 +414,7 @@ class AccountViews:
                             self.sessions[key]["collected"] = True
                         self.dispatch_command("status")
 
-            group.update(layout=layout, remember=remember, paint=paint, zoom_pane=zoom_pane)
+            group.update(layout=layout, remember=remember, paint=paint)
             form.ClientSizeChanged += layout
             form.ResizeEnd += remember
             form.FormClosing += closing
@@ -454,7 +443,6 @@ class AccountViews:
                 panel.Enter += lambda sender, event, k=key: paint(k, True)
                 panel.Leave += lambda sender, event, k=key: paint(k, False)
                 label.Click += lambda sender, event, page=view: page.Focus()
-                label.DoubleClick += lambda sender, event, k=key: zoom_pane(k)
                 session.pop("collected", None)
                 if view.CoreWebView2.IsSuspended:
                     view.CoreWebView2.Resume()
@@ -478,7 +466,6 @@ class AccountViews:
             panel.Dispose()
             group["cells"].pop(key)
             if group["cells"]:
-                group["zoom"] = None
                 group["layout"]()
                 group["remember"]()
                 return
@@ -513,9 +500,6 @@ class AccountViews:
                 if floating.WindowState == FormWindowState.Minimized:
                     floating.WindowState = FormWindowState.Normal
                 floating.Activate()
-                group = session.get("groupForm")
-                if group and group["zoom"] and group["zoom"] != identifier:
-                    group["zoom_pane"](identifier)
                 session["view"].Focus()
                 return
             self._show(identifier)
