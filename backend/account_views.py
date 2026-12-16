@@ -9,7 +9,7 @@ from backend.browser import MUSE_URL
 from backend.desktop import capture_region
 from backend.store import read_json, write_json
 from backend.continuity import log
-from backend.window_layout import screens, tiles, fit
+from backend.window_layout import screens, tiles, fit, window_title, pane_bounds
 from backend.clash import SharedMihomo
 from backend.proxy import proxy_port
 from backend.quota_parser import CLOSE_SETTINGS_JS, QUOTA_PROBE_JS
@@ -27,6 +27,14 @@ REPLY_JS = r"""(() => {
   const buttons = [...document.querySelectorAll('button, [role="button"]')];
   const running = buttons.some(el => el.getClientRects().length &&
     /^(stop generating|stop response|停止生成|停止回复|停止回答)$/i.test((el.getAttribute('aria-label') || el.title || el.innerText || '').trim()));
+  if (!running) {
+    const last = [...document.querySelectorAll('[data-message-role="user"]')].at(-1);
+    const badges = last?.querySelectorAll('[role="status"],[role="alert"],[aria-live]') || [];
+    for (const badge of badges) {
+      const status = badge.textContent.trim() || (badge.getAttribute('aria-label') || '').trim();
+      if (/^(仍在发送中|正在发送|发送中|still sending|sending)[.…。]*$/i.test(status)) return "sending";
+    }
+  }
   return running ? "generating" : document.querySelector('textarea, [contenteditable="true"]') ? "idle" : null;
 })()"""
 
@@ -46,6 +54,11 @@ return input.dispatchEvent(paste) ? 'unconfirmed' : 'accepted';
 
 
 def track_reply(session, state):
+    if state == "sending":
+        session["sending"] = True
+        return False
+    if state in ("generating", "idle"):
+        session.pop("sending", None)
     if state == "generating":
         session["generating"] = True
     elif state == "idle":
@@ -110,6 +123,8 @@ class AccountViews:
                           if isinstance(item, dict) and isinstance(item.get("bounds"), list)
                           and len(item["bounds"]) == 4 and all(type(i) is int for i in item["bounds"])}
         self.previous_windows = [key for key, item in self.positions.items() if item.get("open")]
+        self.previous_layout = self.positions.copy()
+        self.staging = set()
         self._main_low = None
         self.dark = False
         self.mihomo = SharedMihomo()
@@ -119,9 +134,11 @@ class AccountViews:
         if self.window is not None and getattr(self.window, "native", None) is not None:
             def apply():
                 apply_form_theme(self.window.native, self.dark)
-                for session in self.sessions.values():
+                for key, session in self.sessions.items():
                     if floating := session.get("window"):
                         apply_form_theme(floating, self.dark)
+                    if group := session.get("groupForm"):
+                        group["paint"](key)
                     for popup in session.get("popups", ()):
                         apply_form_theme(popup, self.dark)
 
@@ -204,7 +221,7 @@ class AccountViews:
                         if self.notify:
                             self.notify("Muse 回复已结束，打开工作台查看。")
                         self.dispatch_command("status")
-            if identifier == self.active or session.get("window") or session.get("generating"):
+            if identifier == self.active or session.get("window") or session.get("generating") or session.get("sending"):
                 session["reply_task"] = core.ExecuteScriptAsync(REPLY_JS)
 
 
@@ -226,7 +243,9 @@ class AccountViews:
         keep = 0 if self.single_account_mode else (5 if fast else MAX_WARM_SESSIONS - 1)
         evicted_routes = []
         for index, (identifier, session) in enumerate(recent):
-            if session.get("quota_probe") or session.get("generating") or session["popups"] or self._has_unsent_work(session):
+            if (session.get("quota_probe") or session.get("generating") or session.get("sending")
+                    or identifier in self.staging or (session.get("collected") and not force)
+                    or session.get("reply_task") is not None or session["popups"] or self._has_unsent_work(session)):
                 continue
             view = session["view"]
             core = view.CoreWebView2
@@ -279,9 +298,9 @@ class AccountViews:
         for popup in list(session["popups"]):
             popup.Close()
         session["view"].Dispose()
-        if floating := session.pop("window", None):
+        if floating := session.get("window"):
             self._remember(identifier, floating, False)
-            floating.Dispose()
+            self._release_form(identifier, session)
         return session.get("route")
 
     def close_others(self):
@@ -313,15 +332,21 @@ class AccountViews:
             # Older runtimes can still use the existing suspend/resume path.
             pass
 
-    def _remember(self, identifier, form, opened=True):
+    def _remember(self, identifier, form, opened=True, *, flush=True):
         from System.Windows.Forms import Screen, FormWindowState
         rect = form.Bounds if form.WindowState == FormWindowState.Normal else form.RestoreBounds
         entry = {"bounds": [rect.X, rect.Y, rect.Width, rect.Height],
                  "screen": str(Screen.FromRectangle(rect).DeviceName),
                  "top": bool(form.TopMost), "open": opened}
+        group = self.sessions.get(identifier, {}).get("groupForm")
+        if group and opened:
+            entry.update(members=list(group["cells"]), columns=group["columns"])
         if self.positions.get(identifier) != entry:
             self.positions[identifier] = entry
-            self._save_positions()
+            if flush:
+                self._save_positions()
+            return True
+        return False
 
     def _save_positions(self):
         if self.layout_path:
@@ -330,12 +355,10 @@ class AccountViews:
             except OSError:
                 log.warning("window layout write failed")
 
-    def arrange(self, ids, display):
+    def arrange(self, ids, positions):
         def apply():
-            available = screens()
-            screen = next((s for s in available if s["id"] == display), available[0])
             from System.Windows.Forms import FormWindowState
-            for key, bounds in zip(ids, tiles(screen["area"], len(ids))):
+            for key, bounds in zip(ids, positions):
                 form = self.sessions[key]["window"]
                 form.WindowState = FormWindowState.Normal
                 form.SetBounds(*bounds)
@@ -343,30 +366,165 @@ class AccountViews:
                 self._remember(key, form)
         self._invoke(apply)
 
+    def combine(self, accounts, bounds, columns, pinned=False):
+        from System.Windows.Forms import Form, FormStartPosition, Panel, Label, DockStyle, CloseReason, Cursors
+        from System.Drawing import ColorTranslator, ContentAlignment, Size
+
+        def apply():
+            form = Form()
+            form.StartPosition = FormStartPosition.Manual
+            form.Icon = self.window.native.Icon
+            form.MinimumSize = Size(min(bounds[2], 600), min(bounds[3], 380))
+            form.SetBounds(*bounds)
+            form.TopMost = pinned
+            cells = {}
+            group = {"cells": cells, "columns": columns, "zoom": None, "form": form}
+
+            def paint(key, active=None):
+                panel, label = cells[key]
+                if active is None:
+                    active = panel.ContainsFocus
+                if active:
+                    background, text = ("#203964", "#c2dbff") if self.dark else ("#dfebff", "#154eb1")
+                else:
+                    background, text = ("#171c28", "#b8c4dc") if self.dark else ("#f4f6fb", "#46546a")
+                label.BackColor = ColorTranslator.FromHtml(background)
+                label.ForeColor = ColorTranslator.FromHtml(text)
+
+            def layout(*_):
+                if not cells or form.ClientSize.Width < 1 or form.ClientSize.Height < 1:
+                    return
+                area = (0, 0, form.ClientSize.Width, form.ClientSize.Height)
+                rects = pane_bounds(area, len(cells), columns)
+                zoom = group["zoom"]
+                for key, rect in zip(cells, rects):
+                    panel, _label = cells[key]
+                    if key == zoom:
+                        rect = area
+                    panel.SetBounds(*rect)
+                    panel.Visible = zoom is None or zoom == key
+                hint = "  ·  双击账号名恢复分屏" if zoom else "  ·  双击账号名放大"
+                form.Text = f"Muse Desk  ·  {len(cells)} 个账号" + (hint if len(cells) > 1 else "")
+
+            def zoom_pane(key):
+                group["zoom"] = None if group["zoom"] == key or len(cells) < 2 else key
+                layout()
+                self.sessions[key]["view"].Focus()
+
+            def remember(*_):
+                changed = [self._remember(key, form, flush=False) for key in cells]
+                if any(changed):
+                    self._save_positions()
+
+            def closing(_, event):
+                if event.CloseReason == CloseReason.UserClosing:
+                    event.Cancel = True
+                    if not self.locked:
+                        for key in list(cells):
+                            self._collect(key, self.sessions[key])
+                            self.sessions[key]["collected"] = True
+                        self.dispatch_command("status")
+
+            group.update(layout=layout, remember=remember, paint=paint, zoom_pane=zoom_pane)
+            form.ClientSizeChanged += layout
+            form.ResizeEnd += remember
+            form.FormClosing += closing
+            for account in accounts:
+                key = account["id"]
+                session = self.sessions[key]
+                view = session["view"]
+                panel = Panel()
+                label = Label()
+                label.Dock = DockStyle.Top
+                label.Height = round(30 * form.DeviceDpi / 96)
+                label.TextAlign = ContentAlignment.MiddleLeft
+                label.UseMnemonic = False
+                label.AutoEllipsis = True
+                label.Text = "   " + window_title(account).removesuffix(" · Muse Desk")
+                label.Cursor = Cursors.Hand
+                form.Controls.Add(panel)
+                panel.Controls.Add(view)
+                panel.Controls.Add(label)
+                view.BringToFront()
+                if session.get("window"):
+                    self._release_form(key, session)
+                cells[key] = (panel, label)
+                session.update(window=form, groupForm=group, suspended=False)
+                paint(key)
+                panel.Enter += lambda sender, event, k=key: paint(k, True)
+                panel.Leave += lambda sender, event, k=key: paint(k, False)
+                label.Click += lambda sender, event, page=view: page.Focus()
+                label.DoubleClick += lambda sender, event, k=key: zoom_pane(k)
+                session.pop("collected", None)
+                if view.CoreWebView2.IsSuspended:
+                    view.CoreWebView2.Resume()
+                self._set_memory_target(view.CoreWebView2, low=False)
+                view.Show()
+                if self.active == key:
+                    self.active = None
+            self._layout()
+            self._update_main_memory_target()
+            layout()
+            form.Show()
+            apply_form_theme(form, self.dark)
+            remember()
+        self._invoke(apply)
+
+    def _release_form(self, key, session):
+        form = session.pop("window")
+        group = session.pop("groupForm", None)
+        if group:
+            panel, _ = group["cells"][key]
+            panel.Dispose()
+            group["cells"].pop(key)
+            if group["cells"]:
+                group["zoom"] = None
+                group["layout"]()
+                group["remember"]()
+                return
+        form.Dispose()
+
     def pin_window(self, identifier, enabled):
         def apply():
             form = self.sessions[identifier]["window"]
             form.TopMost = enabled
-            self._remember(identifier, form)
+            if group := self.sessions[identifier].get("groupForm"):
+                group["remember"]()
+            else:
+                self._remember(identifier, form)
         self._invoke(apply)
 
-    def detach(self, identifier, name):
+    def refresh_titles(self, accounts):
+        def apply():
+            for key, session in self.sessions.items():
+                if key in accounts and session.get("window"):
+                    if group := session.get("groupForm"):
+                        group["cells"][key][1].Text = "   " + window_title(accounts[key]).removesuffix(" · Muse Desk")
+                    else:
+                        session["window"].Text = window_title(accounts[key])
+        self._invoke(apply)
+
+    def detach(self, identifier, title, size="standard"):
         from System.Windows.Forms import Form, CloseReason, FormWindowState, FormStartPosition
 
         def move():
             session = self.sessions[identifier]
             if floating := session.get("window"):
-                floating.WindowState = FormWindowState.Normal
+                if floating.WindowState == FormWindowState.Minimized:
+                    floating.WindowState = FormWindowState.Normal
                 floating.Activate()
+                group = session.get("groupForm")
+                if group and group["zoom"] and group["zoom"] != identifier:
+                    group["zoom_pane"](identifier)
+                session["view"].Focus()
                 return
             self._show(identifier)
             floating = Form()
-            floating.Text = f"{name} · Muse Desk"
+            floating.Text = title
             saved = self.positions.get(identifier, {})
             available = screens()
             screen = next((s for s in available if s["id"] == saved.get("screen")), available[0])
-            left, top, width, height = screen["area"]
-            default = (left + (width - 900) // 2, top + (height - 720) // 2, 900, 720)
+            default = tiles(screen["area"], 1, size=size)[0]
             floating.StartPosition = FormStartPosition.Manual
             floating.SetBounds(*fit(saved.get("bounds", default), screen["area"]))
             floating.TopMost = bool(saved.get("top"))
@@ -376,16 +534,7 @@ class AccountViews:
                 if event.CloseReason == CloseReason.UserClosing and session.get("window"):
                     event.Cancel = True
                     if not self.locked:
-                        self._remember(identifier, floating, False)
-                        self._dock(session)
-                        core = session["view"].CoreWebView2
-                        try:
-                            session["unsent_work_check"] = core.ExecuteScriptAsync(UNSENT_WORK_JS)
-                            session["reply_task"] = core.ExecuteScriptAsync(REPLY_JS)
-                        except Exception:
-                            session["unsent_work"] = True
-                        session["view"].Hide()
-                        session["hidden_at"] = monotonic()
+                        self._collect(identifier, session)
                         self.dispatch_command("status")
 
             floating.FormClosing += closing
@@ -400,10 +549,31 @@ class AccountViews:
             apply_form_theme(floating, self.dark)
         self._invoke(move)
 
-    def _dock(self, session):
-        if floating := session.pop("window", None):
+    def _dock(self, key, session):
+        if session.get("window"):
             self.panel.Controls.Add(session["view"])
-            floating.Dispose()
+            self._release_form(key, session)
+
+    def _collect(self, key, session):
+        self._remember(key, session["window"], False)
+        self._dock(key, session)
+        core = session["view"].CoreWebView2
+        try:
+            session["unsent_work_check"] = core.ExecuteScriptAsync(UNSENT_WORK_JS)
+            session["reply_task"] = core.ExecuteScriptAsync(REPLY_JS)
+        except Exception:
+            session["unsent_work"] = True
+        session["view"].Hide()
+        session["hidden_at"] = monotonic()
+
+    def collect_all(self):
+        def apply():
+            for key, session in list(self.sessions.items()):
+                if session.get("window"):
+                    self._collect(key, session)
+                    # Keep the same live page until the user opens it again.
+                    session["collected"] = True
+        self._invoke(apply)
 
     def set_locked(self, locked):
         def apply():
@@ -420,11 +590,12 @@ class AccountViews:
         if identifier is not None:
             if floating := self.sessions[identifier].get("window"):
                 self._remember(identifier, floating, False)
-                self._dock(self.sessions[identifier])
+                self._dock(identifier, self.sessions[identifier])
         previous = self.active
         self.active = identifier
         if identifier is not None:
             self.sessions[identifier]["unread"] = False
+            self.sessions[identifier].pop("collected", None)
         now = monotonic()
         if previous is not None and previous != identifier:
             session = self.sessions[previous]
@@ -521,7 +692,10 @@ class AccountViews:
         state = {"route": route, "popups": [], "success": False, "suspended": False}
         def show():
             self.sessions[identifier] = state
-            self._show(identifier)
+            if identifier in self.staging:
+                state["last_shown"] = state["hidden_at"] = monotonic()
+            else:
+                self._show(identifier)
 
         try:
             if verify_port is not None:
@@ -903,6 +1077,7 @@ class AccountViews:
         def reset_reply(*_):
             state.pop("reply_task", None)
             state.pop("generating", None)
+            state.pop("sending", None)
 
         core.NavigationStarting += reset_reply
         core.NavigationStarting += navigate

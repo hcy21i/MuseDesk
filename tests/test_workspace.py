@@ -21,7 +21,7 @@ import psutil
 
 from backend.account_views import AccountViews, DRAFT_IN_MUSE_JS, MAX_WARM_SESSIONS, TOP_BAR_HEIGHT, TOP_PANEL_HEIGHT
 from backend.browser import running, runtime_path, serve_browser
-from backend.proxy import relay_for
+from backend.proxy import relay_for, socks_tunnel, SocksFailure
 from backend.quota_parser import QUOTA_PROBE_JS, parse_usage_text
 from backend.backup import export_settings, read_settings
 from backend.clash import SharedMihomo, detect_core, mihomo_port, read_configuration, read_nodes, route_config, selected_nodes
@@ -44,7 +44,7 @@ class HttpProxyFixture(socketserver.StreamRequestHandler):
 class SocksProxyFixture(socketserver.StreamRequestHandler):
     def handle(self):
         version, length = self.rfile.read(2)
-        assert version == 5 and 2 in self.rfile.read(length)
+        assert version == 5 and self.rfile.read(length) == b"\x02"
         self.wfile.write(b"\x05\x02")
         version, length = self.rfile.read(2)
         username = self.rfile.read(length)
@@ -84,6 +84,52 @@ class RelayTests(unittest.TestCase):
     def test_socks_forwards_domain_to_upstream(self):
         fixture = self.tunnel(SocksProxyFixture, "socks5")
         self.assertEqual((fixture.domain, fixture.target_port), (b"example.invalid", 443))
+
+    def test_socks_long_credentials_and_fragmented_reply(self):
+        endpoint, credentials = proxy_endpoint("socks5://alice%40test:" + "x"*255 + "@127.0.0.1:443")
+        self.assertEqual(endpoint["port"], 443)
+        conn = Mock()
+        conn.recv.side_effect = [b"\x05", b"\x02", b"\x01\x00", b"\x05\x00\x00\x03", b"\x03", b"abc\x01\xbb"]
+        socks_tunnel(conn, "example.invalid", 443, *credentials)
+        self.assertEqual(conn.sendall.call_args_list[1].args[0], b"\x01\x0aalice@test\xff" + b"x"*255)
+
+    def test_socks_noauth_and_auth_method_mismatch(self):
+        conn = Mock()
+        conn.recv.side_effect = [b"\x05\x00", b"\x05\x00\x00\x04", bytes(18)]
+        socks_tunnel(conn, "::1", 443, "", "")
+        self.assertEqual(conn.sendall.call_args_list[0].args[0], b"\x05\x01\x00")
+        self.assertEqual(conn.sendall.call_args_list[1].args[0], b"\x05\x01\x00\x04"+bytes(15)+b"\x01\x01\xbb")
+        conn.recv.side_effect = [b"\x05\x00"]
+        with self.assertRaisesRegex(SocksFailure, "SOCKS_METHOD"):
+            socks_tunnel(conn, "example.invalid", 443, "alice", "secret")
+
+    def test_socks_target_failure_and_early_close(self):
+        conn = Mock()
+        conn.recv.side_effect = [b"\x05\x00", b"\x05\x05\x00\x01"]
+        with self.assertRaisesRegex(SocksFailure, "SOCKS_TARGET"):
+            socks_tunnel(conn, "192.0.2.1", 443, "", "")
+        conn.recv.side_effect = [b"\x05", b""]
+        with self.assertRaisesRegex(SocksFailure, "SOCKS_PROTOCOL"):
+            socks_tunnel(conn, "example.invalid", 443, "alice", "secret")
+
+    def test_socks_auth_failure_reaches_workspace_without_credentials(self):
+        class Refuse(socketserver.StreamRequestHandler):
+            def handle(self):
+                self.rfile.read(3)
+                self.wfile.write(b"\x05\x02")
+                self.rfile.read(14)
+                self.wfile.write(b"\x01\x01")
+
+        with socketserver.TCPServer(("127.0.0.1", 0), Refuse) as upstream, tempfile.TemporaryDirectory() as tmp:
+            thread = threading.Thread(target=upstream.handle_request, daemon=True)
+            thread.start()
+            app = Workspace(Path(tmp))
+            endpoint = f"socks5://alice:secret@127.0.0.1:{upstream.server_address[1]}"
+            saved = app.dispatch("saveProxy", {"name": "test", "endpoint": endpoint})
+            result = app.dispatch("checkProxy", {"id": saved["data"]["proxies"][0]["id"]})
+            self.assertIn("SOCKS5 认证失败", result["data"]["notice"])
+            self.assertNotIn("secret", str(result))
+            thread.join(3)
 
     def test_unreachable_upstream_returns_502(self):
         with socket.socket() as reserved:

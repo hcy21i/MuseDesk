@@ -9,14 +9,72 @@ import threading
 from time import perf_counter
 from urllib.parse import urlsplit
 
-import socks
-
 from backend.clash import mihomo_port
 from backend.store import unseal
 
 
 def authority(host, port):
     return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
+SOCKS_ERRORS = {
+    "SOCKS_UNREACHABLE": "无法连接 SOCKS5 服务器，请检查地址、端口与网络。",
+    "SOCKS_TIMEOUT": "SOCKS5 连接或握手超时，请检查线路和服务状态。",
+    "SOCKS_PROTOCOL": "SOCKS5 握手异常，请核对协议和端口。",
+    "SOCKS_METHOD": "SOCKS5 服务器不接受所选认证方式，请核对账密或白名单模式。",
+    "SOCKS_AUTH": "SOCKS5 认证失败，请核对用户名、密码和服务有效期。",
+    "SOCKS_TARGET": "SOCKS5 已连接，但代理未能连接目标地址。",
+}
+
+
+class SocksFailure(OSError):
+    pass
+
+
+def socks_tunnel(conn, host, port, username, password):
+    def read(size):
+        data = bytearray()
+        while len(data) < size:
+            part = conn.recv(size - len(data))
+            if not part:
+                raise SocksFailure("SOCKS_PROTOCOL")
+            data.extend(part)
+        return bytes(data)
+
+    def field(value):
+        if not 1 <= len(value) <= 255:
+            raise SocksFailure("SOCKS_PROTOCOL")
+        return bytes([len(value)]) + value
+
+    # Offer exactly the configured method. Some paid endpoints reject
+    # mixed offers, and a credentialed proxy must not silently skip auth.
+    method = 2 if username else 0
+    conn.sendall(bytes([5, 1, method]))
+    version, selected = read(2)
+    if version != 5:
+        raise SocksFailure("SOCKS_PROTOCOL")
+    if selected != method:
+        raise SocksFailure("SOCKS_METHOD")
+    if username:
+        conn.sendall(b"\x01" + field(username.encode()) + field(password.encode()))
+        if read(2) != b"\x01\x00":
+            raise SocksFailure("SOCKS_AUTH")
+
+    try:
+        ip = ipaddress.ip_address(host)
+        target = (b"\x01" if ip.version == 4 else b"\x04") + ip.packed
+    except ValueError:
+        target = b"\x03" + field(host.encode("idna"))
+    conn.sendall(b"\x05\x01\x00" + target + port.to_bytes(2, "big"))
+    version, status, reserved, kind = read(4)
+    if version != 5 or reserved:
+        raise SocksFailure("SOCKS_PROTOCOL")
+    if status:
+        raise SocksFailure("SOCKS_TARGET")
+    size = read(1)[0] if kind == 3 else {1: 4, 4: 16}.get(kind)
+    if not size:
+        raise SocksFailure("SOCKS_PROTOCOL")
+    read(size + 2)
 
 
 class Relay(ThreadingHTTPServer):
@@ -28,15 +86,11 @@ class Relay(ThreadingHTTPServer):
     def connect_upstream(self, host, port):
         proxy = self.proxy
         address = (proxy["host"], proxy["port"])
-        if proxy["scheme"] == "socks5h":
-            return socks.create_connection(
-                (host, port), timeout=8, proxy_type=socks.SOCKS5, proxy_addr=address[0],
-                proxy_port=address[1], proxy_rdns=True,
-                proxy_username=self.username or None, proxy_password=self.password or None,
-            )
-
         connection = socket.create_connection(address, timeout=8)
         try:
+            if proxy["scheme"] == "socks5h":
+                socks_tunnel(connection, host, port, self.username, self.password)
+                return connection
             target = authority(host, port)
             headers = [f"CONNECT {target} HTTP/1.1", f"Host: {target}"]
             if self.username:
@@ -78,8 +132,13 @@ class ConnectHandler(BaseHTTPRequestHandler):
             return
         try:
             upstream = self.server.connect_upstream(target.hostname, target.port)
-        except OSError:
-            self.send_error(502, "Upstream proxy unavailable")
+        except (OSError, UnicodeError) as error:
+            reason = "Upstream proxy unavailable"
+            if self.server.proxy["scheme"] == "socks5h":
+                reason = "SOCKS_TIMEOUT" if isinstance(error, TimeoutError) else "SOCKS_UNREACHABLE"
+                if isinstance(error, SocksFailure):
+                    reason = str(error)
+            self.send_error(502, reason)
             return
 
         with upstream:
@@ -118,6 +177,12 @@ def https_via_port(port, host):
     connection.set_tunnel(host, 443)
     try:
         yield connection
+    except OSError as error:
+        # http.client reports failed CONNECTs via the local relay's reason.
+        code = str(error).removeprefix("Tunnel connection failed: 502 ")
+        if code in SOCKS_ERRORS:
+            raise SocksFailure(code) from None
+        raise
     finally:
         connection.close()
 

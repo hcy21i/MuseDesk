@@ -55,6 +55,21 @@ class DesktopTests(TestCase):
         self.assertTrue(views.sessions["a"]["unread"])
         views.notify.assert_called_once()
 
+    def test_sending_survives_switch_without_false_completion(self):
+        views = AccountViews(None, self.app.data_dir)
+        views.single_account_mode = True
+        state = {"view": Mock(Visible=False), "popups": [], "last_shown": 0, "hidden_at": 0,
+                 "reply_task": SimpleNamespace(IsCompleted=True, IsFaulted=False, IsCanceled=False, Result='"sending"')}
+        views.sessions["a"] = state
+        views._suspend_background(force=True)
+        views._poll_replies()
+        self.assertTrue(state["sending"])
+        state.pop("reply_task")
+        views._suspend_background(force=True)
+        state["view"].CoreWebView2.TrySuspendAsync.assert_not_called()
+        self.assertFalse(track_reply(state, "idle"))
+        self.assertNotIn("sending", state)
+
     def test_screenshot_cancel_and_target(self):
         views = AccountViews(None, self.app.data_dir)
         views.active = "a"

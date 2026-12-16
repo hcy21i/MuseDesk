@@ -17,7 +17,7 @@ from backend import updates, management, continuity, dashboard, window_layout
 from backend.backup import backup_name, export_settings, read_settings
 from backend.browser import EXECUTABLES, MUSE_URL, browser_paths, close_windows, running, runtime_path, start_worker, window_handles
 from backend.clash import CORE_NAMES, detect_core, node_revision, read_configuration, verge_profiles
-from backend.proxy import check_exit, check_exit_port, check_https_port, proxy_port
+from backend.proxy import SOCKS_ERRORS, SocksFailure, check_exit, check_exit_port, check_https_port, proxy_port
 from backend.github_skills import update_bundle, find_community_repos, import_github_skills, open_community_source, read_community_skill
 from backend.quota_parser import parse_usage_text
 from backend.skills import (
@@ -177,6 +177,7 @@ class Workspace:
             "notifications": lambda p: self._dashboard(dashboard.manage_notifications, p),
             "project": self._project, "setPassword": self._password,
             "resources": self._resources, "arrange": self._arrange, "pinWindow": self._pin_window,
+            "collectWindows": self._collect_windows,
             "detach": self._detach, "storage": lambda _: management.storage(self.data_dir),
             "restoreArchive": self._restore_archive,
             "diagnose": lambda p: management.diagnose(self, p.get("repair") is True),
@@ -260,6 +261,9 @@ class Workspace:
         workspace = load(self.data_dir)
         change(workspace, payload)
         self._save(workspace)
+        if (change is dashboard.edit_accounts and payload["action"] == "group" and self._account_views
+                and any(self._account_views.sessions.get(key, {}).get("window") for key in payload["ids"])):
+            self._account_views.refresh_titles(workspace["accounts"])
         return self._snapshot({})
 
     def _upgrade_checkpoint(self):
@@ -350,18 +354,67 @@ class Workspace:
         self._account_views.pin_window(payload["id"], payload["enabled"] is True)
         return self._snapshot({})
 
+    def _collect_windows(self, _):
+        self._account_views.collect_all()
+        return self._snapshot({})
+
     def _arrange(self, payload):
         views = self._account_views
         workspace = load(self.data_dir)
         restore = payload.get("restore") is True
         ids = ([i for i in views.previous_windows if i in workspace["accounts"]]
                if restore else payload["ids"])
-        if not restore and (len(ids) not in (2, 4) or len(set(ids)) != len(ids)):
-            raise ValueError("请选择两个或四个不同账号。")
         active = views.previous_active if restore and views.previous_active in workspace["accounts"] else None
         accounts = dashboard.selected_accounts(workspace, ids) if ids or not active else []
+        groups = []
+        if restore:
+            used = set()
+            for key in ids:
+                saved = views.previous_layout.get(key, {})
+                if key in used or not isinstance(saved.get("members"), list):
+                    continue
+                members = list(dict.fromkeys(k for k in saved["members"] if k in ids and k not in used))
+                if key not in members or len(members) < 2:
+                    continue
+                screens = window_layout.screens()
+                display = next((s for s in screens if s["id"] == saved.get("screen")), screens[0])
+                columns = saved.get("columns")
+                if type(columns) is not int or columns < 1:
+                    columns = None
+                groups.append((members, window_layout.fit(saved["bounds"], display["area"]),
+                               columns, bool(saved.get("top"))))
+                used.update(members)
+        if not restore:
+            if len(accounts) != len(ids):
+                raise ValueError("请勿重复选择账号。")
+            available = window_layout.screens()
+            screen = next((s for s in available if s["id"] == payload.get("screen")), available[0])
+            size = workspace.get("ui", {}).get("windowSize", "standard")
+            positions = window_layout.tiles(screen["area"], len(ids), payload.get("columns"), size)
+            if len(ids) > 1 and payload.get("combined") is True:
+                groups.append((ids, window_layout.windowed_area(screen["area"], size), payload.get("columns"),
+                               any(views.positions.get(i, {}).get("top") for i in ids)))
+        grouped = set()
+        for members, bounds, columns, pinned in groups:
+            views.staging.update(members)
+            try:
+                for key in members:
+                    if key not in views.sessions:
+                        try:
+                            self._start_embedded({"id": key})
+                        except ValueError as error:
+                            name = workspace["accounts"][key]["name"]
+                            raise ValueError(f"「{name}」未能打开，请先单独核对账号和线路。{error}") from error
+                views.combine([workspace["accounts"][k] for k in members], bounds, columns, pinned)
+                grouped.update(members)
+            finally:
+                views.staging.difference_update(members)
         for account in accounts:
             identifier = account["id"]
+            if identifier in grouped:
+                continue
+            if views.sessions.get(identifier, {}).get("groupForm"):
+                views._invoke(lambda: views._show(identifier))
             if views.sessions.get(identifier, {}).get("window"):
                 continue
             try:
@@ -370,8 +423,8 @@ class Workspace:
                 raise ValueError(f"「{account['name']}」出口发生变化，请先单独打开确认，再重试排列。") from error
             except ValueError as error:
                 raise ValueError(f"「{account['name']}」打开失败：{error} 已打开的独立窗口已保留。") from error
-        if not restore:
-            views.arrange(ids, payload.get("screen"))
+        if not restore and not grouped:
+            views.arrange(ids, positions)
         elif active and active not in ids:
             try:
                 self._start_embedded({"id": active})
@@ -384,10 +437,12 @@ class Workspace:
         return self._snapshot({})
 
     def _float_account(self, payload):
-        account = load(self.data_dir)["accounts"][payload["id"]]
+        workspace = load(self.data_dir)
+        account = workspace["accounts"][payload["id"]]
         if account["id"] not in self._account_views.sessions:
             self._start_embedded(payload)
-        self._account_views.detach(account["id"], account["name"])
+        self._account_views.detach(account["id"], window_layout.window_title(account),
+                                   workspace.get("ui", {}).get("windowSize", "standard"))
 
     def _snapshot(self, _):
         workspace = load(self.data_dir)
@@ -448,6 +503,7 @@ class Workspace:
             "ui": {"autoQuota": raw_ui.get("autoQuota") is not False,
                    "autoUpdate": raw_ui.get("autoUpdate") is not False, "theme": theme, "railCollapsed": rail_collapsed, "accountView": account_view,
                    "performanceMode": window_layout.performance_mode(raw_ui),
+                   **({"windowSize": raw_ui["windowSize"]} if "windowSize" in raw_ui else {}),
                    "singleAccountMode": window_layout.performance_mode(raw_ui) == "eco"},
             "clash": {"source": clash.get("source", ""), "core": core if core and Path(core).is_file() else "",
                       "filter": clash.get("filter", ""), "exclude": clash.get("exclude", ""),
@@ -456,6 +512,7 @@ class Workspace:
             "accounts": [
                 {**account, "running": running(self.data_dir, account["id"]) is not None,
                  "floating": bool(self._account_views and self._account_views.sessions.get(account["id"], {}).get("window")),
+                 "combined": bool(self._account_views and self._account_views.sessions.get(account["id"], {}).get("groupForm")),
                  "unread": bool(self._account_views and self._account_views.sessions.get(account["id"], {}).get("unread")),
                  "embedded": bool(self._account_views and account["id"] in self._account_views.sessions),
                  "suspended": bool(self._account_views and self._account_views.sessions.get(account["id"], {}).get("suspended"))}
@@ -509,6 +566,8 @@ class Workspace:
     def _check_launch_exit(self, workspace, account, accepted, port):
         try:
             observed = normalized_ip(check_exit_port(port))
+        except SocksFailure as error:
+            raise ValueError(SOCKS_ERRORS[str(error)]) from None
         except (OSError, HTTPException):
             observed = None
         if not observed:
@@ -1059,6 +1118,8 @@ class Workspace:
             account.pop("launchExitIp", None)
         workspace["accounts"][account_id] = account
         self._save(workspace)
+        if previous and self._account_views and self._account_views.sessions.get(account_id, {}).get("window"):
+            self._account_views.refresh_titles(workspace["accounts"])
         return self._snapshot({})
 
     def _fastest_available_proxy(self, workspace, account_id):
@@ -1190,6 +1251,10 @@ class Workspace:
             with proxy_port(proxy, workspace.get("clash")) as port:
                 try:
                     check_https_port(port, urlsplit(MUSE_URL).hostname)
+                except SocksFailure as error:
+                    proxy["museCheck"] = {"ok": False, "at": utc_now()}
+                    self._save(workspace)
+                    raise ValueError(SOCKS_ERRORS[str(error)]) from None
                 except (OSError, HTTPException):
                     proxy["museCheck"] = {"ok": False, "at": utc_now()}
                     self._save(workspace)
@@ -1538,6 +1603,8 @@ class Workspace:
             try:
                 ip, latency = check_exit(proxy, clash)
                 return ip, latency, None
+            except SocksFailure as error:
+                return None, None, SOCKS_ERRORS[str(error)]
             except ValueError as error:
                 return None, None, str(error)
             except TimeoutError:
@@ -1646,6 +1713,10 @@ class Workspace:
             if account_view not in {"grid", "list"}:
                 raise ValueError("无效的账号视图设置。")
             ui["accountView"] = account_view
+        if "windowSize" in payload:
+            if payload["windowSize"] not in window_layout.SIZES:
+                raise ValueError("无效的窗口尺寸。")
+            ui["windowSize"] = payload["windowSize"]
         if "performanceMode" in payload:
             mode = payload["performanceMode"]
             if mode not in ("eco", "balanced", "performance"):

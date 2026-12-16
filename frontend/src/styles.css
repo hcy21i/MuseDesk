@@ -333,7 +333,9 @@ h1 { font-size: 27px; line-height: 1.25; font-weight: 760; letter-spacing: -.65p
 .proxy-row + .proxy-row { border-top: 1px solid var(--border); }
 .proxy-row:hover { background: var(--surface-elevated); }
 .proxy-badges { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 5px; }
-.proxy-detail { display: grid; gap: 4px; justify-items: start; }
+.proxy-detail { display: grid; min-width: 0; gap: 4px; justify-items: start; }
+.proxy-detail small.check-failed { color: var(--danger); overflow-wrap: anywhere; }
+.proxy-name .mono { overflow-wrap: anywhere; min-width: 0; }
 .proxy-detail small { display: block; color: var(--muted); font-size: 12px; }
 .proxy-detail > span { overflow-wrap: anywhere; }
 .mono { font-family: Consolas, "Cascadia Mono", monospace; font-size: 12px; font-variant-numeric: tabular-nums; }

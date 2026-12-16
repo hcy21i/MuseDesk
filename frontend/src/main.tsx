@@ -49,7 +49,7 @@ type ExtraQuotaInfo = {
 type Account = {
   quotaHistory?: { day: string; at: string; used: number }[]
   id: string; name: string; note: string; browser: Kind; proxyId: string | null; running: boolean;
-  floating?: boolean; review?: Review; embedded?: boolean; suspended?: boolean; language?: string; launchExitIp?: string
+  floating?: boolean; combined?: boolean; review?: Review; embedded?: boolean; suspended?: boolean; language?: string; launchExitIp?: string
   checkedQuotaAt?: string; syncedQuotaAt?: string; syncError?: string
   group?: string; pinned?: boolean; avatar?: string; unread?: boolean
 }
@@ -73,7 +73,7 @@ export type Snapshot = {
   accounts: Account[]; proxies: Proxy[]; browsers: Browser[]; notice?: string;
   skills?: SkillSummary[];
   activeEmbedded: string | null; allowSharedExit?: boolean;
-  ui?: { theme: ThemePref; railCollapsed: boolean; accountView?: AccountView; performanceMode?: Mode; singleAccountMode?: boolean; autoQuota?: boolean; autoUpdate?: boolean };
+  ui?: { windowSize?: 'compact' | 'standard' | 'wide'; theme: ThemePref; railCollapsed: boolean; accountView?: AccountView; performanceMode?: Mode; singleAccountMode?: boolean; autoQuota?: boolean; autoUpdate?: boolean };
   clash: { source: string; core: string; filter: string; exclude: string; sources?: ClashSource[] }
 }
 type Tab = 'windows' | 'quota' | 'inbox' | 'projects' | 'accounts' | 'skills' | 'proxies' | 'settings'
@@ -837,7 +837,7 @@ function App({ onLocked }: { onLocked: () => void }) {
 
   const title = tabs.find(item => item.id === tab)?.label
   const descriptions = {
-    windows: '管理独立窗口、显示器和后台资源占用。',
+    windows: '勾选多个账号后，默认在同一个窗口内分屏。',
     quota: '比较各账号的周额度、重置时间和最近 30 天的同步记录。',
     inbox: '保留最近 100 条额度变化与同步提醒。',
     projects: '把相关账号、对话、Skill 和常用文件放在一起。一个账号可以参与多个项目。',
@@ -1539,7 +1539,7 @@ function App({ onLocked }: { onLocked: () => void }) {
                     <div className="account-row-main">
                       {handle(account)}{avatar(account, true)}
                       <div className="identity">
-                        <h2 title={account.name}>{account.name}{account.floating && ' · 独立窗口'}{account.unread && <Bell size={13} aria-label="回复已结束" />}</h2>
+                        <h2 title={account.name}>{account.name}{account.floating && (account.combined ? ' · 组合窗口' : ' · 独立窗口')}{account.unread && <Bell size={13} aria-label="回复已结束" />}</h2>
                         <span>
                           <Monitor size={12} />{names[account.browser]}
                           {account.pinned && <Pin size={12} aria-label="置顶" />}
@@ -1608,7 +1608,7 @@ function App({ onLocked }: { onLocked: () => void }) {
                     <div className="card-top">
                       <div className="drag-avatar">{handle(account)}{avatar(account)}</div>
                       <div className="identity">
-                        <h2 title={account.name}>{account.name}{account.floating && ' · 独立窗口'}{account.unread && <Bell size={13} aria-label="回复已结束" />}</h2>
+                        <h2 title={account.name}>{account.name}{account.floating && (account.combined ? ' · 组合窗口' : ' · 独立窗口')}{account.unread && <Bell size={13} aria-label="回复已结束" />}</h2>
                         <span>
                           <Monitor size={12} />{names[account.browser]}
                           {account.language && <span className="pill muted">{account.language}</span>}
@@ -1990,7 +1990,7 @@ function App({ onLocked }: { onLocked: () => void }) {
                     <small>{proxy.scheme === 'clash' ? 'Clash 节点' : proxy.authenticated ? '已加密凭据' : '无需认证'}</small>
                   </div>
                   <div className="proxy-detail" title={proxy.checkedAt ? new Date(proxy.checkedAt).toLocaleString() : undefined}>
-                    {proxy.exitIp
+                    {proxy.exitIp && !proxy.exitError
                       ? <div className="ip-copy-row">
                           <span className="mono">{proxy.exitIp}</span>
                           <button type="button" className="copy-inline" aria-label={'复制出口 IP ' + proxy.exitIp} title="复制出口 IP"
@@ -1998,7 +1998,7 @@ function App({ onLocked }: { onLocked: () => void }) {
                             {copiedKey === 'proxy-' + proxy.id ? <Check size={12} /> : <Copy size={12} />}
                           </button>
                         </div>
-                      : <span>尚未检测</span>}
+                      : <span>{proxy.exitError ? '检测失败' : '尚未检测'}</span>}
                     <div className="proxy-badges">
                       <small>出口 IP</small>
                       {proxy.latencyMs != null && !proxy.exitError && !proxy.unavailable &&

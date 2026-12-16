@@ -121,6 +121,7 @@ def main():
             width=1160, height=760, min_size=(850, 590),
             background_color=DARK_BG if initial_dark else LIGHT_BG,
         )
+        window.events.before_show += lambda: window_layout.place_workbench(window.native)
         window.expose(workspace.dispatch)
         account_views = AccountViews(window, workspace.data_dir)
         account_views.rail_collapsed = bool(saved_ui.get("railCollapsed", True))
