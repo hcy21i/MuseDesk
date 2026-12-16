@@ -9,7 +9,7 @@
 独立 WebView2 配置隔离 · 代理池与 Clash Verge 节点路由 · 自动额度巡检 · Skill 社区与本地仓库 · 加密备份
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D4?style=flat-square&logo=windows)](https://github.com/hcy21i/MuseDesk/releases/latest)
-[![Release](https://img.shields.io/badge/Release-v1.2.0-10B981?style=flat-square)](https://github.com/hcy21i/MuseDesk/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v1.2.1-10B981?style=flat-square)](https://github.com/hcy21i/MuseDesk/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square)](LICENSE)
 [![Stack](https://img.shields.io/badge/Stack-Python%203.12%20%7C%20React%2019%20%7C%20WebView2-1B4BE4?style=flat-square)](#项目结构)
 [![CI](https://github.com/hcy21i/MuseDesk/actions/workflows/ci.yml/badge.svg)](https://github.com/hcy21i/MuseDesk/actions/workflows/ci.yml)
@@ -60,7 +60,7 @@ Muse Desk 源码采用 [MIT 许可证](LICENSE)。第三方依赖适用各自的
 
 无需安装 Python 或 Node.js，仅需系统自带或安装 **Microsoft Edge WebView2 Runtime**（Windows 11 默认内置）。
 
-### v1.2.0 窗口与性能
+### v1.2.1 窗口与性能
 
 - 点击账号名可将焦点切换到对应网页，当前账号标题会高亮，分屏布局保持不变。
 
