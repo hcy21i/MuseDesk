@@ -398,7 +398,7 @@ class WorkspaceTests(unittest.TestCase):
                 "Assigned": ("203.0.113.1", 200), "Duplicate": ("::ffff:203.0.113.1", 10),
                 "Fast": ("203.0.113.2", 100), "Slow": ("203.0.113.3", 270),
             }
-            with patch("backend.workspace.check_exit", side_effect=lambda proxy, _: measurements[proxy["name"]]):
+            with patch("backend.proxy_service.check_exit", side_effect=lambda proxy, _: measurements[proxy["name"]]):
                 measured = app.dispatch("checkAllProxies")["data"]
             ids = {proxy["name"]: proxy["id"] for proxy in measured["proxies"]}
             self.assertTrue(app.dispatch("saveAccount", {
@@ -548,7 +548,7 @@ class WorkspaceTests(unittest.TestCase):
             self.assertTrue(app.dispatch("saveAccount", {
                 "name": "Muse", "browser": "chrome", "proxyId": bound,
             })["ok"])
-            with patch("backend.workspace.check_exit", side_effect=TimeoutError):
+            with patch("backend.proxy_service.check_exit", side_effect=TimeoutError):
                 checked = app.dispatch("checkAllProxies")["data"]["proxies"]
             self.assertTrue(all("超时" in item["exitError"] for item in checked))
             result = app.dispatch("cleanProxies", {"mode": "failed"})["data"]["proxies"]
@@ -600,7 +600,7 @@ class WorkspaceTests(unittest.TestCase):
             })["ok"])
             self.assertNotIn("private", (data / "workspace.json").read_text("utf-8"))
 
-            with patch("backend.workspace.check_exit", return_value=("203.0.113.1", 180)):
+            with patch("backend.proxy_service.check_exit", return_value=("203.0.113.1", 180)):
                 result = app.dispatch("checkAllProxies")
                 self.assertEqual(result["data"]["proxies"][0]["exitIp"], "203.0.113.1")
             synced = app.dispatch("syncClash")["data"]["proxies"][0]
@@ -944,7 +944,7 @@ class WorkspaceTests(unittest.TestCase):
                     raise TimeoutError
                 return ips[proxy["name"]], 380 if proxy["name"] in {"M1", "C3"} else 180
 
-            with patch("backend.workspace.check_exit", side_effect=fake_exit):
+            with patch("backend.proxy_service.check_exit", side_effect=fake_exit):
                 app.dispatch("checkAllProxies")
             cleaned = app.dispatch("cleanProxies", {"mode": "duplicate"})["data"]
             kept = {item["name"] for item in cleaned["proxies"]}
@@ -1163,7 +1163,7 @@ class WorkspaceTests(unittest.TestCase):
             p1 = app.dispatch("saveProxy", {"name": "N1", "endpoint": "127.0.0.1:8001"})["data"]["proxies"][-1]["id"]
             p2 = app.dispatch("saveProxy", {"name": "N2", "endpoint": "127.0.0.1:8002"})["data"]["proxies"][-1]["id"]
             measurements = {"N1": ("198.51.100.5", 100), "N2": ("198.51.100.5", 180)}
-            with patch("backend.workspace.check_exit", side_effect=lambda proxy, _: measurements[proxy["name"]]):
+            with patch("backend.proxy_service.check_exit", side_effect=lambda proxy, _: measurements[proxy["name"]]):
                 app.dispatch("checkAllProxies")
 
             self.assertFalse(app.dispatch("snapshot")["data"]["allowSharedExit"])

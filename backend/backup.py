@@ -4,7 +4,7 @@ import json
 import win32crypt
 from pywintypes import error as WindowsError
 
-from backend.store import discard_legacy_cli_settings, normalize_clash, write_bytes
+from backend.store import validate_workspace, write_bytes
 
 EXTENSION = ".musedesk"
 
@@ -22,13 +22,11 @@ def read_settings(path):
     try:
         _, raw = win32crypt.CryptUnprotectData(path.read_bytes(), None, None, None, 1)
         payload = json.loads(raw)
-        workspace = payload["workspace"]
-        if payload["version"] != 1 or not all(isinstance(workspace[key], dict)
-                                             for key in ("accounts", "proxies", "browsers")):
+        if payload["version"] != 1:
             raise ValueError
+        return validate_workspace(payload["workspace"])
     except (OSError, ValueError, KeyError, TypeError, WindowsError):
         raise ValueError("无法读取备份。请选择由当前 Windows 用户创建的 Muse Desk 备份。") from None
-    return normalize_clash(discard_legacy_cli_settings(workspace))
 
 
 def backup_name():

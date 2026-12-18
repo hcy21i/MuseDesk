@@ -1,9 +1,8 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { Bell, Check, ChevronRight, RotateCw, TrendingUp } from 'lucide-react'
-import type { Snapshot } from './main'
+import type { Snapshot } from './types'
 
 type Account = Snapshot['accounts'][number]
-export type EventItem = { id: string; accountId: string; at: string; message: string; error: boolean; read: boolean }
 type Run = (command: string, payload: object) => void
 
 const time = (at?: string | null) => at ? new Date(at).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '暂无'

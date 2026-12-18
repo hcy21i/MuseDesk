@@ -1,9 +1,8 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { FolderPlus, LockKeyhole, Plus, PanelsTopLeft } from 'lucide-react'
-import type { Snapshot } from './main'
+import type { Snapshot, Project } from './types'
 import { request } from './bridge'
 
-export type Project = { id: string; name: string; notes: string; accounts: string[]; skills: string[]; files: string[] }
 type Props = { data: Snapshot; commit: (data: Snapshot) => void; busy: boolean }
 type Report = { issues: string[]; broken: number; fixed: number }
 type StorageInfo = { sizes: Record<string, number>; archives: string[] }

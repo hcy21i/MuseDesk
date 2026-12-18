@@ -66,9 +66,10 @@ class Workspace040(TestCase):
     def test_filtered_check_and_binding(self):
         data = load(self.root)
         for pid in ("one", "two"):
-            data["proxies"][pid] = {"id": pid, "scheme": "http", "name": pid, "exitIp": "192.0.2.1"}
+            data["proxies"][pid] = {"id": pid, "scheme": "http", "name": pid, "exitIp": "192.0.2.1",
+                                    "host": "localhost", "port": 8080, "secret": None}
         self.app._save(data)
-        with patch("backend.workspace.check_exit", return_value=("192.0.2.1", 80)) as check:
+        with patch("backend.proxy_service.check_exit", return_value=("192.0.2.1", 80)) as check:
             self.call("checkAllProxies", ids=["two"])
             self.assertEqual(check.call_count, 1)
             self.assertEqual(check.call_args.args[0]["id"], "two")

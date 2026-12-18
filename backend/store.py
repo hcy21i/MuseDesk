@@ -52,11 +52,67 @@ def load(data_dir):
     config = data_dir / "workspace.json"
     if not config.exists() and any((data_dir / name).exists() for name in ("profiles", "backups", "runtime/session.json")):
         raise ValueError("工作区配置文件缺失，请从备份恢复。")
-    workspace = read_json(config, {"accounts": {}, "proxies": {}, "browsers": {}})
-    if not isinstance(workspace, dict) or not all(isinstance(workspace.get(key), dict)
-                                                  for key in ("accounts", "proxies", "browsers")):
-        raise ValueError("工作区配置格式错误，请从备份恢复。")
-    return normalize_clash(discard_legacy_cli_settings(workspace))
+    return validate_workspace(read_json(config, {"accounts": {}, "proxies": {}, "browsers": {}}))
+
+
+def validate_workspace(workspace):
+    """Use the same persisted format for startup, recovery and encrypted backups."""
+    def require(condition):
+        if not condition:
+            raise ValueError("工作区配置格式错误，请从备份恢复。")
+
+    def text(value):
+        return isinstance(value, str) and bool(value.strip())
+
+    require(isinstance(workspace, dict))
+    for key in ("accounts", "proxies", "browsers"):
+        require(isinstance(workspace.get(key), dict))
+    for key in ("ui", "clash"):
+        require(isinstance(workspace.get(key, {}), dict))
+    require(all(isinstance(path, str) for path in workspace["browsers"].values()))
+    ui = workspace.get("ui", {})
+    for key in ("theme", "performanceMode", "accountView", "windowSize"):
+        require(isinstance(ui.get(key, ""), str))
+    for key in ("projects", "files", "bookmarks", "notifications", "favorites"):
+        entries = workspace.get(key, [])
+        require(isinstance(entries, list) and all(isinstance(item, dict) for item in entries))
+    for key, fields in (("files", ("id", "path", "name")), ("bookmarks", ("id", "accountId", "url")),
+                        ("notifications", ("id", "accountId", "message")), ("projects", ("id", "name"))):
+        for item in workspace.get(key, []):
+            require(all(text(item.get(field)) for field in fields))
+    for project in workspace.get("projects", []):
+        require(all(isinstance(project.get(key), list) for key in ("accounts", "files", "skills")))
+
+    clash = workspace.get("clash", {})
+    require(isinstance(clash.get("sources", {}), dict))
+    for entry in clash.get("sources", {}).values():
+        require(isinstance(entry, dict) and text(entry.get("path")))
+    for key in ("source", "core"):
+        require(clash.get(key) is None or isinstance(clash[key], str))
+    for group in ("accounts", "proxies"):
+        for key, item in workspace[group].items():
+            require(isinstance(item, dict) and item.get("id") == key and text(item.get("name")))
+    normalize_clash(discard_legacy_cli_settings(workspace))
+    for proxy in workspace["proxies"].values():
+        if proxy.get("scheme") == "clash":
+            require(text(proxy.get("source")))
+        else:
+            require(proxy.get("scheme") in ("http", "socks5h") and text(proxy.get("host")))
+            require(type(proxy.get("port")) is int and 1 <= proxy["port"] <= 65535)
+            require("secret" in proxy and (proxy["secret"] is None or text(proxy["secret"])))
+    for key, account in workspace["accounts"].items():
+        require(re.fullmatch(r"[a-zA-Z0-9_-]+", key))
+        require(isinstance(account.get("browser"), str) and account["browser"] in BROWSERS)
+        require("proxyId" in account)
+        pid = account["proxyId"]
+        require(pid is None or (text(pid) and pid in workspace["proxies"]))
+        require(isinstance(account.get("review", {}), dict))
+        for field in ("note", "language", "group", "avatar"):
+            require(isinstance(account.get(field, ""), str))
+        history = account.get("quotaHistory", [])
+        require(isinstance(history, list) and all(isinstance(point, dict) and text(point.get("day"))
+                                                  for point in history))
+    return workspace
 
 
 def discard_legacy_cli_settings(workspace):

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { LayoutGrid, PanelBottomClose, Pin, ExternalLink, Monitor, RotateCcw, Focus, Cpu, MemoryStick } from 'lucide-react'
-import type { Snapshot } from './main'
+import type { Snapshot, Mode } from './types'
 import { request } from './bridge'
 
 const modes = [
@@ -8,7 +8,6 @@ const modes = [
   ['balanced', '均衡', '保留最近 1 个后台页面，闲置 30 秒尝试休眠，90 秒后释放。'],
   ['performance', '性能', '保留最近 5 个后台页面，闲置 3 分钟尝试休眠，15 分钟后释放。'],
 ] as const
-export type Mode = typeof modes[number][0]
 type Stats = {
   memory: number; cpu: number | null; processes: number; previous: string[]; pinned: string[]
   screens: { id: string; area: number[]; primary: boolean }[]

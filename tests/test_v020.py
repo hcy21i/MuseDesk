@@ -73,9 +73,10 @@ class ReleaseTests(unittest.TestCase):
     def test_verified_exit_replaces_stale_cache_only_after_validation(self):
         with tempfile.TemporaryDirectory() as folder:
             app = Workspace(Path(folder))
-            account = {"id": "a", "proxyId": "p", "launchExitIp": "192.0.2.1"}
-            proxy = {"exitIp": "192.0.2.2", "latencyMs": 12}
-            data = {"accounts": {"a": account}, "proxies": {"p": proxy}}
+            account = {"id": "a", "proxyId": "p", "launchExitIp": "192.0.2.1", "name": "A", "browser": "edge"}
+            proxy = {"exitIp": "192.0.2.2", "latencyMs": 12, "id": "p", "name": "P", "scheme": "http",
+                     "host": "localhost", "port": 8080, "secret": None}
+            data = {"accounts": {"a": account}, "proxies": {"p": proxy}, "browsers": {}}
             with patch("backend.workspace.check_exit_port", return_value="192.0.2.3"):
                 with self.assertRaises(ExitChanged):
                     app._check_launch_exit(data, account, None, 1234)

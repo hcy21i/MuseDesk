@@ -29,6 +29,13 @@ BUILTIN = {"DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"}
 INFO_NODE = re.compile(r"^\s*(?:[^\w\s]+\s*)?(?:\u5269\u4f59\u6d41\u91cf|\u5269\u9918\u6d41\u91cf|\u5957\u9910\u5230\u671f|\u5230\u671f\u65f6\u95f4|\u8ddd\u79bb\u4e0b\u6b21\u91cd\u7f6e|traffic remaining|expire time)\s*[:\uff1a]", re.I)
 
 
+def clash_source_key(value):
+    try:
+        return str(Path(value).resolve()).casefold()
+    except OSError:
+        return str(value).casefold()
+
+
 def verge_homes():
     if base := os.environ.get("APPDATA"):
         for name in ("io.github.clash-verge-rev.clash-verge-rev", "io.github.clash-verge-rev.clash-verge-rev.dev", "clash-verge"):

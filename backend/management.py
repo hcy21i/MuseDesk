@@ -129,11 +129,11 @@ def diagnose(app, repair):
         issues.append("数据目录无法写入，请将程序移到当前用户可写的位置。")
     if shutil.disk_usage(root.parent).free < 512 * 1024 ** 2:
         issues.append("磁盘可用空间不足 512 MB，请释放空间。")
-    for kind, path in app._snapshot_browser_paths(workspace).items():
+    for kind, path in app.snapshots.browser_paths(workspace).items():
         if not path or not Path(path).is_file():
             issues.append(f"{kind} 外部浏览器不可用，请在设置中选择安装路径。")
     clash = workspace.get("clash", {})
-    if clash.get("sources") and not Path(clash.get("core") or app.detected_core or "").is_file():
+    if clash.get("sources") and not Path(clash.get("core") or app.proxies.detected_core or "").is_file():
         issues.append("未找到 Mihomo，请在代理池选择内核。")
     for source in clash.get("sources", {}).values():
         if not Path(source["path"]).is_file():
