@@ -69,6 +69,7 @@ class Workspace:
         self.lock = self.runtime.lock
         self._views_lock = RLock()
         self._skills_lock = RLock()
+        self._resources_lock = RLock()
         self._exclusive = False
         self.access = management.DeskLock(data_dir)
         self.gate = RLock()
@@ -139,7 +140,7 @@ class Workspace:
             except Exception:
                 return {"ok": False, "error": "无法切换工作台锁定状态。"}
             changing = command not in {"snapshot", "runtimeState", "checkUpdate", "outboundNetwork", "listClashProfiles",
-                                       "checkProgress", "quotaProgress", "findCommunityRepos", "storage"}
+                                       "checkProgress", "quotaProgress", "findCommunityRepos", "storage", "resources"}
             exclusive = command in {"copyWorkspace", "restoreBackup", "recoverSettings", "deleteAccount"}
             if command == "scheduleQuota" and (self.pending_changes or self.interrupted):
                 return {"ok": True, "data": {"retryAfter": 30}}
@@ -240,7 +241,7 @@ class Workspace:
                 return {"ok": True, "data": ""}
             method = methods[command]
             if command in {"scheduleQuota", "refreshQuota", "refreshAllQuotas", "checkProxy", "checkAllProxies",
-                           "snapshot", "runtimeState", "storage", "outboundNetwork", "listClashProfiles", "browseBrowser",
+                           "snapshot", "runtimeState", "storage", "resources", "outboundNetwork", "listClashProfiles", "browseBrowser",
                            "copyWorkspace", "restoreBackup", "recoverSettings", "exportBackup", "localBackup",
                            "exportContext", "openAccount", "closeAccount", "deleteAccount", "library",
                            "importClash", "syncClash", "selectMihomo"}:
@@ -358,9 +359,13 @@ class Workspace:
 
     def _resources(self, _):
         views = self._account_views
-        return {**self.meter.sample(), "screens": window_layout.screens(),
-                "previous": views.previous_windows + ([views.previous_active] if views.previous_active else []),
-                "pinned": [key for key, item in views.positions.items() if item.get("top")]}
+        with self._resources_lock:
+            sample = self.meter.sample()
+        positions = list(views.positions.items()) if views else []
+        previous = (views.previous_windows + ([views.previous_active] if views.previous_active else [])) if views else []
+        return {**sample, "screens": window_layout.screens(),
+                "previous": previous,
+                "pinned": [key for key, item in positions if item.get("top")]}
 
     def _pin_window(self, payload):
         self._account_views.pin_window(payload["id"], payload["enabled"] is True)

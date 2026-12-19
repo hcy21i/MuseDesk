@@ -63,7 +63,7 @@ export type Snapshot = {
   ui?: { windowSize?: 'compact' | 'standard' | 'wide'; theme: ThemePref; railCollapsed: boolean; accountView?: AccountView; performanceMode?: Mode; singleAccountMode?: boolean; autoQuota?: boolean; autoUpdate?: boolean };
   clash: { source: string; core: string; filter: string; exclude: string; sources?: ClashSource[] }
 }
-export type Tab = 'windows' | 'quota' | 'inbox' | 'projects' | 'accounts' | 'skills' | 'proxies' | 'settings'
+export type Tab = 'windows' | 'quota' | 'inbox' | 'accounts' | 'skills' | 'proxies' | 'settings'
 export type Editor = { type: 'account'; account?: Account } | { type: 'proxy'; proxy?: Proxy } |
   { type: 'review'; account: Account } |
   { type: 'skill'; skill?: SkillDetail } |

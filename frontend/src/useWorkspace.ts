@@ -71,6 +71,9 @@ export function useWorkspace(resetProxyFilters: () => void) {
     if ((notice?.error || notice?.text.includes('截图') || notice?.text.includes('已收藏') || notice?.text.includes('已复制文件')) && data?.activeEmbedded && railCollapsed) {
       void updateUi({ railCollapsed: false })
     }
+    if (!notice || notice.error || notice.confirmExit || notice.skillCopy) return
+    const timer = window.setTimeout(() => setNotice(current => current === notice ? undefined : current), 3500)
+    return () => window.clearTimeout(timer)
   }, [notice])
 
   function edit(value: Editor) {

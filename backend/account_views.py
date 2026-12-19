@@ -1,4 +1,5 @@
 from contextlib import nullcontext
+import html
 import json
 from pathlib import Path
 from threading import Event, Thread
@@ -13,7 +14,7 @@ from backend.window_layout import screens, tiles, fit, window_title, pane_bounds
 from backend.clash import SharedMihomo
 from backend.proxy import proxy_port
 from backend.quota_parser import CLOSE_SETTINGS_JS, QUOTA_PROBE_JS
-from backend.window_theme import apply_form_theme, resolve_dark_mode
+from backend.window_theme import DARK_BG, LIGHT_BG, apply_form_theme, resolve_dark_mode
 
 
 IDLE_SECONDS = 30
@@ -216,7 +217,13 @@ class AccountViews:
                     continue
                 session.pop("reply_task", None)
                 if not task.IsFaulted and not task.IsCanceled:
-                    if track_reply(session, json.loads(task.Result)):
+                    try:
+                        parsed = json.loads(task.Result)
+                        finished = track_reply(session, parsed)
+                    except (ValueError, TypeError):
+                        log.warning("reply poll parse failed")
+                        finished = False
+                    if finished:
                         session["unread"] = identifier != self.active
                         if self.notify:
                             self.notify("Muse 回复已结束，打开工作台查看。")
@@ -1049,22 +1056,91 @@ class AccountViews:
         view.CoreWebView2InitializationCompleted += initialized
         view.EnsureCoreWebView2Async(None)
 
+    def _render_error_page(self, core, title, detail, target_url=MUSE_URL):
+        parsed = urlsplit(str(target_url or ""))
+        retry_url = str(target_url) if parsed.scheme in {"https", "http"} else MUSE_URL
+        bg, fg, muted, border, btn = (
+            (DARK_BG, "#eceff4", "#939cad", "#252a35", "#2f72e8")
+            if self.dark
+            else (LIGHT_BG, "#111827", "#5f6878", "#e6e9ef", "#2563eb")
+        )
+        safe_title = html.escape(title)
+        safe_detail = html.escape(detail)
+        safe_url = html.escape(retry_url, quote=True)
+        markup = (
+            "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'>"
+            f"<title>{safe_title}</title><style>"
+            f"body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;"
+            f"background:{bg};color:{fg};font-family:'Segoe UI','Microsoft YaHei UI',sans-serif;padding:24px;box-sizing:border-box}}"
+            f".card{{max-width:460px;width:100%;border:1px solid {border};border-radius:14px;padding:24px;box-sizing:border-box}}"
+            f"h1{{margin:0 0 10px;font-size:18px}}p{{margin:0 0 18px;font-size:13px;line-height:1.6;color:{muted};word-break:break-word}}"
+            f"a{{display:inline-block;padding:8px 16px;border-radius:8px;background:{btn};color:#fff;text-decoration:none;font-size:13px}}"
+            "</style></head><body><main class='card'>"
+            f"<h1>{safe_title}</h1><p>{safe_detail}</p>"
+            f"<a href='{safe_url}'>重新加载</a>"
+            "</main></body></html>"
+        )
+        try:
+            core.NavigateToString(markup)
+        except Exception:
+            log.warning("webview error page render failed")
+
     def _configure(self, core, state):
         core.Settings.AreHostObjectsAllowed = False
         core.Settings.IsWebMessageEnabled = False
 
         def navigate(_, args):
-            scheme = urlsplit(str(args.Uri)).scheme
+            uri = str(args.Uri)
+            scheme = urlsplit(uri).scheme
             if scheme not in {"https", "http", "about"}:
                 args.Cancel = True
+            elif scheme in {"https", "http"}:
+                state["last_url"] = uri
+                state["error_page_active"] = False
 
         def reset_reply(*_):
             state.pop("reply_task", None)
             state.pop("generating", None)
             state.pop("sending", None)
 
+        def nav_completed(sender, args):
+            if getattr(args, "IsSuccess", True):
+                return
+            status = str(getattr(args, "WebErrorStatus", "Unknown"))
+            if status in {"OperationCanceled"} or state.get("error_page_active"):
+                return
+            log.warning("webview navigation failed status=%s", status)
+            state["error_page_active"] = True
+            source = str(getattr(sender, "Source", "") or "")
+            target = source if urlsplit(source).scheme in {"https", "http"} else state.get("last_url") or MUSE_URL
+            self._render_error_page(
+                sender,
+                "页面加载失败",
+                f"无法打开目标页面（{status}）。请检查代理节点、网络连接或稍后重试。",
+                target,
+            )
+
+        def process_failed(sender, args):
+            kind = str(getattr(args, "ProcessFailedKind", "Unknown"))
+            log.warning("webview process failed kind=%s", kind)
+            if self.notify:
+                self.notify("内嵌浏览器页面异常，请刷新或重新打开账号。")
+            if kind == "BrowserProcessExited":
+                return
+            state["error_page_active"] = True
+            source = str(getattr(sender, "Source", "") or "")
+            target = source if urlsplit(source).scheme in {"https", "http"} else state.get("last_url") or MUSE_URL
+            self._render_error_page(
+                sender,
+                "内嵌页面已中断",
+                f"浏览器渲染进程发生异常（{kind}）。点击下方按钮重新加载页面。",
+                target,
+            )
+
         core.NavigationStarting += reset_reply
         core.NavigationStarting += navigate
+        core.NavigationCompleted += nav_completed
+        core.ProcessFailed += process_failed
         core.NewWindowRequested += lambda sender, args: self._popup(sender, args, state)
 
     def _popup(self, sender, args, state):

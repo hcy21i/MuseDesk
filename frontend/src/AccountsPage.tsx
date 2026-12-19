@@ -1,8 +1,8 @@
 import {
-  ArrowUpDown, ArrowUpRight, Bell, Check, Copy, LayoutGrid, List, LoaderCircle, Monitor, Ellipsis,
+  ArrowUpDown, ArrowUpRight, Bell, Check, Copy, LayoutGrid, List, LoaderCircle, Ellipsis,
   Pin, Plus, RotateCw, Search, ShieldAlert, Square, X, GripVertical
 } from 'lucide-react'
-import type { AccountSort, ExtraQuotaInfo, Account, Tab } from './types'
+import type { AccountSort, Account, Tab } from './types'
 import { MuseIcon, QuotaBar, Empty } from './components'
 import { names, formatDate, reviewDue, getExtraQuota, remaining } from './format'
 import type { WorkspaceState } from './useWorkspace'
@@ -25,10 +25,18 @@ export function AccountsPage({ workspace, model, list, setTab, switchAccount }: 
           setSearch, search, setAccountFilter, accountFilter, accountSort, setAccountSort, setAccountGroup,
           accountGroup, accountFilterCounts, groups, shownAccounts, chosen, manual, moveAccount } = list
 
+  function hasSyncIssue(a: Account) {
+    const meta = accountMeta.get(a.id)!
+    return !!(a.syncError || meta.proxy?.exitError || meta.proxy?.museCheck?.ok === false)
+  }
+  function syncTooltip(a: Account) {
+    return a.syncedQuotaAt ? `上次同步 ${formatDate(a.syncedQuotaAt)}` : '尚未同步额度'
+  }
   function syncLabel(a: Account) {
     const meta = accountMeta.get(a.id)!
     const problem = a.syncError?.startsWith('出口 IP 已从') ? '出口变化，请确认线路' : a.syncError
     const network = meta.proxy?.exitError ? '出口检测失败' : meta.proxy?.museCheck?.ok === false ? 'Muse 不可达' : ''
+    if (!problem && !network) return null
     return <div className="sync-label">
       {network && <strong>{network}</strong>}
       {problem && <div className="sync-warning">
@@ -44,22 +52,21 @@ export function AccountsPage({ workspace, model, list, setTab, switchAccount }: 
     const used = a.review?.quotaUsed
     const extra = getExtraQuota(a.review)
     if (!a.syncedQuotaAt || used == null) return <div className="quota-empty">
-      <span>周额度 · 暂未获取</span><span>额外额度 · 暂未获取</span>
+      <span>周额度 · 暂未获取</span>
     </div>
     if (!freshIds.has(a.id)) return <div className="quota-history">
-      <span>上次周额度剩余 {100 - used}%</span>
-      {extra && <span>上次额外额度 · {extra.remaining || (extra.used != null ? '已用 ' + extra.used + '%' : extra.raw)}</span>}
-      <small>历史记录，数据可能已过期</small>
+      <QuotaBar value={used} compact variant="history" detail="历史记录" />
+      {extra && <small className="quota-history-extra">额外 · {extra.remaining || (extra.used != null ? '已用 ' + extra.used + '%' : extra.raw)}</small>}
     </div>
     return <>
       <QuotaBar value={used} compact />
-      {a.review?.quotaReset && <small className="quota-reset-line">周额度重置：{formatDate(a.review.quotaReset)}</small>}
+      {a.review?.quotaReset && <small className="quota-reset-line">重置 · {formatDate(a.review.quotaReset)}</small>}
       {extra?.used != null
         ? <QuotaBar value={extra.used} compact variant="extra"
             label={extra.neverExpires ? '额外额度 · 从不过期' : '额外额度'}
             detail={extra.remaining ?? undefined} />
-        : <div className="quota-extra-inline"><span>额外额度</span>
-            <small>{extra?.remaining || extra?.raw || '暂未获取'}</small></div>}
+        : extra && <div className="quota-extra-inline"><span>额外额度</span>
+            <small>{extra.remaining || extra.raw}</small></div>}
     </>
   }
   function itemProps(a: Account) {
@@ -106,42 +113,41 @@ export function AccountsPage({ workspace, model, list, setTab, switchAccount }: 
     ? Math.round(recordedValues.reduce((sum, v) => sum + v, 0) / recordedValues.length)
     : null
   const avgRemaining = avgUsed != null ? Math.max(0, 100 - avgUsed) : null
-  const extraEntries = recentQuotas.map(a => getExtraQuota(a.review)).filter((item): item is ExtraQuotaInfo => item !== null)
-  const extraUsedValues = extraEntries.map(item => item.used).filter((value): value is number => value != null)
-  const avgExtraRemaining = extraUsedValues.length > 0
-    ? Math.round(100 - extraUsedValues.reduce((sum, v) => sum + v, 0) / extraUsedValues.length)
-    : null
-  const signedInCount = recentQuotas.filter(a => a.review?.sessionState === 'signedIn').length
-  const needsLoginCount = accounts.filter(a => a.review?.sessionState === 'needsLogin').length
   const upcomingReset = recentQuotas
     .filter(account => !!account.review?.quotaReset && Date.parse(account.review.quotaReset) > now)
     .sort((a, b) => Date.parse(a.review!.quotaReset!) - Date.parse(b.review!.quotaReset!))[0]
   return <>
-    {recommended && <div className="notice recommendation">
-      <span>推荐 · {recommended.name}　周额度剩余 {100 - recommended.review!.quotaUsed!}%</span>
-      <button className="button" disabled={!!busy} onClick={() => switchAccount(recommended)}>立即使用</button>
-    </div>}
-    {attention.length > 0 && <div className="notice reminder">
-      <span><Bell size={16} />{attention.length} 个账号需要关注</span>
-      {!!failures.length && <button className="button" disabled={quotaRunning || !!busy}
-        onClick={() => void act('refreshAllQuotas', { mode: 'failed' }, '')}>重试失败项 ({failures.length})</button>}
-      <button type="button" className="button" onClick={() => setAccountFilter('attention')}>查看需关注</button>
-    </div>}
-    {accounts.length > 0 && <div className="metrics" aria-label="账号概览">
-      <button onClick={() => { setAccountFilter('all'); setAccountGroup(''); setSearch('') }}><span>全部账号</span><b>{accounts.length}</b><small>{signedInCount} 个近期确认登录</small></button>
-      <button onClick={() => setAccountFilter('active')}><span>运行中</span><b>{activeCount}</b><small>{accounts.length - activeCount} 个已关闭</small></button>
-      <button onClick={() => setTab('quota')} title={upcomingReset ? '即将重置 · ' + upcomingReset.name : '查看额度趋势'}><span>周额度平均剩余</span>
-        <b>{avgRemaining == null ? '—' : avgRemaining + '%'}</b><small>近一小时同步 {recordedValues.length}/{accounts.length}</small></button>
-      <button onClick={() => setAccountFilter('attention')}><span>需要关注</span><b className={attention.length ? 'metric-warning' : ''}>{attention.length}</b>
-        <small>{needsLoginCount} 个需登录</small></button>
-    </div>}
-    {!!extraEntries.length && <p className="extra-summary">额外额度 · {extraEntries.length} 个账号有记录{avgExtraRemaining != null && '，平均剩余 ' + avgExtraRemaining + '%'}</p>}
+    {failures.length > 0
+      ? <div className="status-strip warn" role="status">
+          <span><Bell size={14} />{failures.length} 个账号同步失败{attention.length > failures.length ? ` · 共 ${attention.length} 个需关注` : ''}</span>
+          <div className="status-strip-actions">
+            <button type="button" className="button sm" disabled={quotaRunning || !!busy}
+              onClick={() => void act('refreshAllQuotas', { mode: 'failed' }, '')}>重试失败项</button>
+            <button type="button" className="button ghost sm" onClick={() => setAccountFilter('attention')}>查看</button>
+          </div>
+        </div>
+      : recommended && <div className="status-strip">
+          <span>推荐 · <strong>{recommended.name}</strong>　周额度剩 {100 - recommended.review!.quotaUsed!}%</span>
+          <button type="button" className="button sm" disabled={!!busy} onClick={() => switchAccount(recommended)}>立即使用</button>
+        </div>}
     <div className="toolbar account-toolbar">
-      <button className={'button' + (batch ? ' primary' : '')} disabled={!accounts.length || !!busy} onClick={() => {
-        setBatch(!batch); select([]); setGroupName('')
-      }}>{batch ? '退出批量' : '批量管理'}</button>
+      {accounts.length > 0 ? <div className="filter-pills account-filters" role="group" aria-label="按状态筛选账号">
+        {([
+          ['all', '全部'],
+          ['active', '运行中'],
+          ['stopped', '已关闭'],
+          ['attention', '需关注'],
+        ] as const).map(([key, label]) => (
+          <button key={key} type="button"
+            className={accountFilter === key ? 'filter-pill active' : 'filter-pill'}
+            onClick={() => setAccountFilter(key)}>{label} <span>{accountFilterCounts[key]}</span></button>
+        ))}
+        {avgRemaining != null && <button type="button" className="quota-avg-chip"
+          title={upcomingReset ? '即将重置 · ' + upcomingReset.name : '查看额度趋势'}
+          onClick={() => setTab('quota')}>均剩 {avgRemaining}%</button>}
+      </div> : <div />}
       <div className="toolbar-controls">
-        <label className="search"><Search size={16} /><input placeholder="搜索账号、节点或 IP" aria-label="搜索账号、节点或 IP"
+        <label className="search"><Search size={15} /><input placeholder="搜索账号、节点或 IP" aria-label="搜索账号、节点或 IP"
           value={search} onChange={event => setSearch(event.target.value)} /></label>
         {(groups.length > 0 || accountGroup) && <label className="select-wrap">
           <select className="compact-select" aria-label="按分组筛选账号" value={accountGroup}
@@ -169,20 +175,11 @@ export function AccountsPage({ workspace, model, list, setTab, switchAccount }: 
             <List size={15} />
           </button>
         </div>
+        {accounts.length > 0 && <button className={'button' + (batch ? ' primary' : '')} disabled={!!busy} onClick={() => {
+          setBatch(!batch); select([]); setGroupName('')
+        }}>{batch ? '完成' : '批量'}</button>}
       </div>
     </div>
-    {accounts.length > 0 && <div className="filter-pills account-filters" role="group" aria-label="按状态筛选账号">
-      {([
-        ['all', '全部'],
-        ['active', '运行中'],
-        ['stopped', '已关闭'],
-        ['attention', '需关注'],
-      ] as const).map(([key, label]) => (
-        <button key={key} type="button"
-          className={accountFilter === key ? 'filter-pill active' : 'filter-pill'}
-          onClick={() => setAccountFilter(key)}>{label} <span>{accountFilterCounts[key]}</span></button>
-      ))}
-    </div>}
     {batch && <fieldset className="surface batch-strip" disabled={!!busy}>
       <label><input type="checkbox" checked={!!shownAccounts.length && chosen.length === shownAccounts.length}
         onChange={e => select(e.target.checked ? shownAccounts.map(a => a.id) : [])} /> 当前筛选 · 已选 {chosen.length}</label>
@@ -212,8 +209,7 @@ export function AccountsPage({ workspace, model, list, setTab, switchAccount }: 
                 <div className="identity">
                   <h2 title={account.name}>{account.name}{account.floating && (account.combined ? ' · 组合窗口' : ' · 独立窗口')}{account.unread && <Bell size={13} aria-label="回复已结束" />}</h2>
                   <span>
-                    <Monitor size={12} />{names[account.browser]}
-                    {account.pinned && <Pin size={12} aria-label="置顶" />}
+                    {names[account.browser]}
                     {account.group && <span className="pill accent" title={account.group}>{account.group}</span>}
                     {account.language && <span className="pill muted">{account.language}</span>}
                     {account.note && <small className="account-row-note" title={account.note}>{account.note}</small>}
@@ -244,10 +240,10 @@ export function AccountsPage({ workspace, model, list, setTab, switchAccount }: 
                   {meta.drifted && <small className="check-failed">出口已变化 · 最新 {meta.proxy?.exitIp}</small>}
                 </div>
               </div>
-              <div className="account-row-quota">
+              <div className="account-row-quota" title={syncTooltip(account)}>
                   {quotaDisplay(account)}
-                  {syncLabel(account)}
-                  {account.review?.reviewAt && <small className={reviewDue(account.review, now) ? 'check-failed' : ''}>
+                  {hasSyncIssue(account) && syncLabel(account)}
+                  {account.review?.reviewAt && reviewDue(account.review, now) && <small className="check-failed">
                     {remaining(account.review.reviewAt, now)}
                   </small>}
                 </div>
@@ -255,8 +251,6 @@ export function AccountsPage({ workspace, model, list, setTab, switchAccount }: 
                   <button className="button action sm" disabled={!!busy} onClick={() => void act('openEmbedded', { id: account.id }, '')}>
                     {isOpening ? <LoaderCircle size={14} className="spin" /> : <>{account.embedded ? '切换' : '打开'}<ArrowUpRight size={14} /></>}
                   </button>
-                  <button className="icon-button outlined sm" disabled={!!busy} title="用外部浏览器打开"
-                    aria-label={'用外部浏览器打开 ' + account.name} onClick={() => void act('openAccount', { id: account.id }, '')}><Monitor size={14} /></button>
                   {account.embedded && <button className="icon-button outlined sm" disabled={!!busy} title="关闭内嵌页面"
                     aria-label={'关闭内嵌页面 ' + account.name} onClick={() => void act('closeEmbedded', { id: account.id }, '')}><X size={14} /></button>}
                   {account.running && <button className="icon-button outlined sm" disabled={!!busy} title="关闭窗口"
@@ -273,64 +267,64 @@ export function AccountsPage({ workspace, model, list, setTab, switchAccount }: 
         : <div className="cards">{shownAccounts.map(account => {
           const meta = accountMeta.get(account.id)!
           const isOpening = openingId === account.id
+          const hasWarningPills = account.review?.sessionState === 'needsLogin' || !!meta.proxy?.unavailable || (meta.ipConflict && !allowSharedExit)
+          const dueReview = !!account.review?.reviewAt && reviewDue(account.review, now)
+          const subtitleParts = [
+            account.group,
+            account.review?.planName,
+            names[account.browser],
+            account.language,
+          ].filter(Boolean)
 
           return (
-            <article className="card surface" key={account.id} {...itemProps(account)}>
+            <article className={'card surface' + (meta.needsAttention ? ' card-attention' : '')} key={account.id} {...itemProps(account)}>
               <div className="card-top">
                 <div className="drag-avatar">{handle(account)}{avatar(account)}</div>
                 <div className="identity">
-                  <h2 title={account.name}>{account.name}{account.floating && (account.combined ? ' · 组合窗口' : ' · 独立窗口')}{account.unread && <Bell size={13} aria-label="回复已结束" />}</h2>
-                  <span>
-                    <Monitor size={12} />{names[account.browser]}
-                    {account.language && <span className="pill muted">{account.language}</span>}
+                  <h2 title={account.name}>
+                    <span className={`status-dot ${meta.statePill.tone === 'online' ? 'online' : meta.statePill.tone === 'warn' ? 'suspended' : ''}`}
+                      title={meta.statePill.label} aria-hidden="true" />
+                    {account.name}{account.floating && (account.combined ? ' · 组合窗口' : ' · 独立窗口')}{account.unread && <Bell size={13} aria-label="回复已结束" />}
+                  </h2>
+                  <span title={subtitleParts.join(' · ')}>
+                    {meta.isActive && <span className={`state-text ${meta.statePill.tone}`}>{meta.statePill.label}</span>}
+                    {subtitleParts.join(' · ')}
                   </span>
                 </div>
                 {more(account)}
               </div>
-              <div className="card-pills">
-                <span className={`pill ${meta.statePill.tone}`}>
-                  <span className={`status-dot ${meta.statePill.tone === 'online' ? 'online' : meta.statePill.tone === 'warn' ? 'suspended' : ''}`} />
-                  {meta.statePill.label}
-                </span>
+              {hasWarningPills && <div className="card-pills">
                 {account.review?.sessionState === 'needsLogin' && <span className="pill danger">需要登录</span>}
-                {account.review?.planName && <span className="pill accent">{account.review.planName}</span>}
-                {account.pinned && <span className="pill muted"><Pin size={11} />置顶</span>}
-                {account.group && <span className="pill accent" title={account.group}>{account.group}</span>}
                 {meta.proxy?.unavailable && <span className="pill danger">节点不可用</span>}
                 {meta.ipConflict && !allowSharedExit && <span className="pill warn"
-                  title={allowSharedExit ? '与另一个账号共用相同的出口 IP' : '与另一个账号使用了相同的出口 IP'}>
+                  title="与另一个账号使用了相同的出口 IP">
                   <ShieldAlert size={12} />同出口 IP
                 </span>}
+              </div>}
+              {account.note && <p className="note note-clamp" title={account.note}>{account.note}</p>}
+              <div className="card-quotas" title={syncTooltip(account)}>{quotaDisplay(account)}</div>
+              <div className="card-net-line">
+                <span className="card-proxy-name" title={meta.proxy ? meta.proxy.name : '直连（忽略系统代理）'}>
+                  {meta.proxy ? meta.proxy.name : '直连'}
+                </span>
+                {meta.effectiveIp && <button type="button" className="copy-inline mono" title="点击复制出口 IP"
+                  onClick={() => copyText('acc-' + account.id, meta.effectiveIp!)}>
+                  {meta.drifted && '原出口 '}
+                  <span>{meta.effectiveIp}</span>
+                  {copiedKey === 'acc-' + account.id ? <Check size={11} /> : <Copy size={11} />}
+                </button>}
               </div>
-              {account.note && <p className="note">{account.note}</p>}
-              <dl>
-                <div><dt>网络</dt><dd title={meta.proxy?.name}>{meta.proxy ? meta.proxy.name : '直连（忽略系统代理）'}</dd></div>
-                {meta.effectiveIp && <div>
-                  <dt>{meta.drifted ? '原出口' : '出口 IP'}</dt>
-                  <dd>
-                    <button type="button" className="copy-inline mono" title="点击复制出口 IP"
-                      onClick={() => copyText('acc-' + account.id, meta.effectiveIp!)}>
-                      <span>{meta.effectiveIp}</span>
-                      {copiedKey === 'acc-' + account.id ? <Check size={12} /> : <Copy size={12} />}
-                    </button>
-                    {meta.drifted && <small className="check-failed ip-drift">出口已变化 · 最新 {meta.proxy?.exitIp}</small>}
-                  </dd>
-                </div>}
-                {account.review?.reviewAt && <div>
-                  <dt>复查提醒</dt>
-                  <dd className={reviewDue(account.review, now) ? 'check-failed' : ''}>{remaining(account.review.reviewAt, now)}</dd>
-                </div>}
-              </dl>
-              <div className="card-quotas">{quotaDisplay(account)}</div>
-              {syncLabel(account)}
+              {(meta.drifted || dueReview || hasSyncIssue(account)) && <div className="card-alert">
+                {meta.drifted && <small className="check-failed">出口已变化 · 最新 {meta.proxy?.exitIp}</small>}
+                {dueReview && <small className="check-failed">复查提醒 · {remaining(account.review!.reviewAt!, now)}</small>}
+                {hasSyncIssue(account) && syncLabel(account)}
+              </div>}
               <div className="card-actions">
                 <button className="button action" disabled={!!busy} onClick={() => void act('openEmbedded', { id: account.id }, '')}>
                   {isOpening
                     ? <><LoaderCircle size={15} className="spin" />正在打开…</>
                     : <>{account.embedded ? '切换到账号' : '打开 Muse'}<ArrowUpRight size={16} /></>}
                 </button>
-                <button className="icon-button outlined" disabled={!!busy} title="用外部浏览器打开"
-                  aria-label={'用外部浏览器打开 ' + account.name} onClick={() => void act('openAccount', { id: account.id }, '')}><Monitor size={15} /></button>
                 {account.embedded && <button className="icon-button outlined" disabled={!!busy} title="关闭内嵌页面"
                   aria-label={'关闭内嵌页面 ' + account.name} onClick={() => void act('closeEmbedded', { id: account.id }, '')}><X size={15} /></button>}
                 {account.running && <button className="icon-button outlined" disabled={!!busy} title="关闭窗口" aria-label={'关闭 ' + account.name}

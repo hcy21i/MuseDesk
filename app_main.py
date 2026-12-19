@@ -15,7 +15,7 @@ from backend import continuity, updates, window_layout
 from backend.store import ASSETS, DATA, FROZEN, ROOT, load, write_json
 from backend.desktop import register_launcher
 from backend.tray import start_tray
-from backend.window_theme import DARK_BG, LIGHT_BG, resolve_dark_mode
+from backend.window_theme import DARK_BG, LIGHT_BG, apply_form_theme, resolve_dark_mode
 from backend.workspace import Workspace
 
 
@@ -121,7 +121,11 @@ def main():
             width=1160, height=760, min_size=(850, 590),
             background_color=DARK_BG if initial_dark else LIGHT_BG,
         )
-        window.events.before_show += lambda: window_layout.place_workbench(window.native)
+        def before_show():
+            window_layout.place_workbench(window.native)
+            apply_form_theme(window.native, initial_dark)
+
+        window.events.before_show += before_show
         window.expose(workspace.dispatch)
         account_views = AccountViews(window, workspace.data_dir)
         account_views.rail_collapsed = bool(saved_ui.get("railCollapsed", True))

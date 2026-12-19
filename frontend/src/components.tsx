@@ -75,10 +75,10 @@ export function MuseDeskMark({ size = 36 }: { size?: number }) {
 }
 
 export function QuotaBar({ value, compact = false, showHeader = true, label, detail, variant = 'weekly' }: {
-  value: number; compact?: boolean; showHeader?: boolean; label?: string; detail?: string; variant?: 'weekly' | 'extra'
+  value: number; compact?: boolean; showHeader?: boolean; label?: string; detail?: string; variant?: 'weekly' | 'extra' | 'history'
 }) {
   const pct = Math.max(0, Math.min(100, value))
-  const tone = pct >= 85 ? 'danger' : pct >= 60 ? 'warn' : variant === 'extra' ? 'extra' : 'online'
+  const tone = variant === 'history' ? 'history' : pct >= 85 ? 'danger' : pct >= 60 ? 'warn' : variant === 'extra' ? 'extra' : 'online'
   const barLabel = label ?? (variant === 'extra' ? '额外额度' : '已用周额度')
   return (
     <div className={compact ? 'quota-meter compact' : 'quota-meter'}>
@@ -88,7 +88,7 @@ export function QuotaBar({ value, compact = false, showHeader = true, label, det
             ? `${barLabel}${detail ? ` · ${detail}` : ` · 剩 ${Math.round(Math.max(0, 100 - pct))}%`}`
             : `${label ?? '周额度'} · 剩 ${Math.round(Math.max(0, 100 - pct))}%`}
         </span>
-        <strong>{ `已用 ${value}%`}</strong>
+        <strong>{variant === 'history' ? (detail ?? '历史记录') : `已用 ${value}%`}</strong>
       </div>}
       <div className="quota-bar" role="progressbar" aria-label={barLabel} aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
         <div className={`quota-bar-fill ${tone}`} style={{ width: `${pct}%` }} />

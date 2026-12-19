@@ -1,5 +1,5 @@
 import { useEffect } from 'react'
-import { ChevronRight, Check, CircleHelp, Copy, Globe2, Network, Pencil, Plus, Search, ShieldAlert, Trash2 } from 'lucide-react'
+import { ChevronRight, Check, Copy, Network, Pencil, Plus, Search, ShieldAlert, Trash2 } from 'lucide-react'
 import { request } from './bridge'
 import type { Proxy, Snapshot } from './types'
 import { Empty } from './components'
@@ -228,7 +228,6 @@ export function ProxiesPage({ data, workspace, filters, model }: Props) {
           const nested = expanded && siblings.length > 1 && shownProxies[index - 1]?.exitIp === ip
           const foldTitle = (expanded ? '收起' : '展开') + '此出口的 ' + siblings.length + ' 条线路'
           return <article key={proxy.id} className={nested ? 'proxy-row pool-child' : 'proxy-row'}>
-            <div className="mini-mark"><Globe2 size={19} /></div>
             <div className="proxy-name">
               <div className="pool-node-title">
                 {siblings.length > 1 && !nested && <button className="exit-fold" type="button"
@@ -254,7 +253,7 @@ export function ProxiesPage({ data, workspace, filters, model }: Props) {
               <span className={proxy.assignedTo ? 'pill online' : 'pill muted'}>
                 {proxy.assignedTo ? `已绑定 · ${proxy.assignedTo}` : owner && !allowSharedExit ? '出口已占用 · ' + owner.name : assignable(proxy) ? '可分配' : '未绑定'}
               </span>
-              <small>{proxy.scheme === 'clash' ? 'Clash 节点' : proxy.authenticated ? '已加密凭据' : '无需认证'}</small>
+              {proxy.scheme !== 'clash' && <small>{proxy.authenticated ? '已加密凭据' : '无需认证'}</small>}
             </div>
             <div className="proxy-detail" title={proxy.checkedAt ? new Date(proxy.checkedAt).toLocaleString() : undefined}>
               {proxy.exitIp && !proxy.exitError
@@ -266,12 +265,9 @@ export function ProxiesPage({ data, workspace, filters, model }: Props) {
                     </button>
                   </div>
                 : <span>{proxy.exitError ? '检测失败' : '尚未检测'}</span>}
-              <div className="proxy-badges">
-                <small>出口 IP</small>
-                {proxy.latencyMs != null && !proxy.exitError && !proxy.unavailable &&
-                  <span className={`pill ${proxy.latencyMs < 250 ? 'online' : proxy.latencyMs < 650 ? 'warn' : 'danger'}`}
-                    title="通过此节点请求出口检测服务的 HTTPS 耗时">{proxy.latencyMs} ms</span>}
-              </div>
+              {proxy.latencyMs != null && !proxy.exitError && !proxy.unavailable &&
+                <span className={`pill ${proxy.latencyMs < 250 ? 'online' : proxy.latencyMs < 650 ? 'warn' : 'danger'}`}
+                  title="通过此节点请求出口检测服务的 HTTPS 耗时">{proxy.latencyMs} ms</span>}
               {proxy.exitError && <small className="check-failed">{proxy.exitError}</small>}
             </div>
             <div className="pool-actions">
@@ -287,6 +283,5 @@ export function ProxiesPage({ data, workspace, filters, model }: Props) {
           </article>
         })}
       </div>}
-    <div className="support-note"><CircleHelp size={16} />{allowSharedExit ? '已开启共用出口模式：多账号可共用同一节点或同一出口 IP，各自仍保留独立浏览器环境。' : '默认每条代理和每个出口 IP 仅绑定一个账号；如需共用可在上方开启「允许共用出口 IP」。'}</div>
   </>
 }

@@ -16,7 +16,8 @@ const { useAccountList } = await vite.ssrLoadModule('/src/useAccountList.ts')
 const { AccountsPage } = await vite.ssrLoadModule('/src/AccountsPage.tsx')
 const { useProxyFilters } = await vite.ssrLoadModule('/src/useProxyFilters.ts')
 const { ProxiesPage } = await vite.ssrLoadModule('/src/ProxiesPage.tsx')
-const { getExtraQuota } = await vite.ssrLoadModule('/src/format.ts')
+const { getExtraQuota, formatDate, localInput, reviewDue, remaining } = await vite.ssrLoadModule('/src/format.ts')
+const { ErrorBoundary } = await vite.ssrLoadModule('/src/ErrorBoundary.tsx')
 
 const now = Date.parse('2026-12-18T12:00:00Z')
 const data = {
@@ -53,6 +54,22 @@ test('extra quota supports legacy text and structured values', () => {
   assert.equal(getExtraQuota({ extraTokens: '已使用 15%（剩余 10）' }).remaining, '剩余 10')
   assert.equal(getExtraQuota({ extraTokens: '15% used', extraUsed: 0 }).used, 0)
   assert.equal(getExtraQuota({}), null)
+})
+
+test('date helpers tolerate invalid strings without throwing', () => {
+  assert.equal(formatDate('not-a-date'), '—')
+  assert.equal(localInput('not-a-date'), '')
+  assert.equal(reviewDue({ reviewAt: 'not-a-date' }, now), false)
+  assert.equal(remaining('not-a-date', now), '—')
+})
+
+test('ErrorBoundary renders recovery fallback instead of blank page', () => {
+  const boundary = new ErrorBoundary({ scope: 'page', children: null })
+  boundary.state = ErrorBoundary.getDerivedStateFromError(new Error('boom'))
+  const html = renderToStaticMarkup(boundary.render())
+  assert.match(html, /当前页面渲染失败/)
+  assert.match(html, /boom/)
+  assert.match(html, /返回账号工作台/)
 })
 
 for (const accountView of ['grid', 'list']) {

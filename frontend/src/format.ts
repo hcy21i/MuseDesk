@@ -18,18 +18,26 @@ export function formatBytes(bytes: number) {
 
 const dateFormat = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' })
 
+function parseDate(value: string | null | undefined) {
+  if (!value) return null
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? null : date
+}
+
 export function formatDate(value: string | null | undefined) {
-  return value ? dateFormat.format(new Date(value)) : '—'
+  const date = parseDate(value)
+  return date ? dateFormat.format(date) : '—'
 }
 
 export function localInput(value: string | null | undefined) {
-  if (!value) return ''
-  const date = new Date(value)
+  const date = parseDate(value)
+  if (!date) return ''
   return new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16)
 }
 
 export function reviewDue(review: Review | undefined, now: number) {
-  return !!review?.reviewAt && Date.parse(review.reviewAt) - now <= 6 * 60 * 60 * 1000
+  const ts = review?.reviewAt ? Date.parse(review.reviewAt) : NaN
+  return Number.isFinite(ts) && ts - now <= 6 * 60 * 60 * 1000
 }
 
 export function getExtraQuota(review?: Review): ExtraQuotaInfo | null {
@@ -59,7 +67,9 @@ export function getExtraQuota(review?: Review): ExtraQuotaInfo | null {
 }
 
 export function remaining(value: string, now: number) {
-  const minutes = Math.ceil((Date.parse(value) - now) / 60_000)
+  const ts = Date.parse(value)
+  if (!Number.isFinite(ts)) return '—'
+  const minutes = Math.ceil((ts - now) / 60_000)
   if (minutes <= 0) return '已到提醒时间'
   if (minutes < 60) return `还有 ${minutes} 分钟`
   if (minutes < 24 * 60) return `还有 ${Math.ceil(minutes / 60)} 小时`

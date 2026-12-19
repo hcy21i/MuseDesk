@@ -85,3 +85,67 @@ class DesktopTests(TestCase):
             self.assertIn("截图", views.screenshot("a"))
         self.assertIn("ClipboardEvent", views._eval_js.call_args.args[1])
         self.assertNotIn(".click()", views._eval_js.call_args.args[1])
+
+    def test_poll_replies_ignores_invalid_json(self):
+        views = AccountViews(None, self.app.data_dir)
+        views.notify = Mock()
+        views.dispatch_command = Mock()
+        bad_task = SimpleNamespace(IsCompleted=True, IsFaulted=False, IsCanceled=False, Result="{broken")
+        views.sessions["a"] = {"view": Mock(), "generating": True, "reply_task": bad_task}
+        views._poll_replies()
+        self.assertIsNot(views.sessions["a"].get("reply_task"), bad_task)
+        self.assertFalse(views.sessions["a"].get("unread", False))
+        views.notify.assert_not_called()
+
+    def test_webview_error_and_crash_handlers(self):
+        class EventHook:
+            def __init__(self):
+                self.handlers = []
+
+            def __iadd__(self, fn):
+                self.handlers.append(fn)
+                return self
+
+            def fire(self, sender, args):
+                for fn in self.handlers:
+                    fn(sender, args)
+
+        core = SimpleNamespace(
+            Settings=SimpleNamespace(AreHostObjectsAllowed=True, IsWebMessageEnabled=True),
+            NavigationStarting=EventHook(),
+            NavigationCompleted=EventHook(),
+            ProcessFailed=EventHook(),
+            NewWindowRequested=EventHook(),
+            Source="about:blank",
+            NavigateToString=Mock(),
+        )
+        views = AccountViews(None, self.app.data_dir)
+        views.notify = Mock()
+        state = {}
+        views._configure(core, state)
+        core.NavigationStarting.fire(core, SimpleNamespace(Uri="https://muse.ai/chat", Cancel=False))
+        core.NavigationCompleted.fire(core, SimpleNamespace(IsSuccess=False, WebErrorStatus="OperationCanceled"))
+        core.NavigateToString.assert_not_called()
+        core.NavigationCompleted.fire(core, SimpleNamespace(IsSuccess=False, WebErrorStatus="ConnectionFailed"))
+        core.NavigateToString.assert_called_once()
+        self.assertIn("https://muse.ai/chat", core.NavigateToString.call_args[0][0])
+        # Second failure while error page is already shown does not loop.
+        core.NavigationCompleted.fire(core, SimpleNamespace(IsSuccess=False, WebErrorStatus="ConnectionFailed"))
+        core.NavigateToString.assert_called_once()
+        # Crash triggers notification and recovery page for renderer crashes.
+        core.NavigationStarting.fire(core, SimpleNamespace(Uri="https://muse.ai/chat", Cancel=False))
+        core.ProcessFailed.fire(core, SimpleNamespace(ProcessFailedKind="RenderProcessExited"))
+        views.notify.assert_called_once()
+        self.assertEqual(core.NavigateToString.call_count, 2)
+        # BrowserProcessExited notifies without calling NavigateToString on a dead core.
+        core.ProcessFailed.fire(core, SimpleNamespace(ProcessFailedKind="BrowserProcessExited"))
+        self.assertEqual(core.NavigateToString.call_count, 2)
+
+    def test_resources_command_is_read_only(self):
+        views = SimpleNamespace(positions={}, previous_windows=[], previous_active=None)
+        self.app._account_views = views
+        self.app._exclusive = True
+        with patch("backend.window_layout.screens", return_value=[{"id": "DISPLAY1", "primary": True, "area": [0, 0, 1920, 1080]}]):
+            res = self.app.dispatch("resources")
+        self.assertTrue(res["ok"])
+        self.assertEqual(self.app.pending_changes, 0)

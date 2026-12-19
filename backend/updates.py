@@ -13,7 +13,7 @@ from zipfile import ZipFile
 
 from backend.store import FROZEN, ROOT
 
-VERSION = "1.2.2"
+VERSION = "1.2.3"
 REPO = "hcy21i/MuseDesk"
 PACKAGE = "MuseDesk-Windows.zip"
 _lock = Lock()
