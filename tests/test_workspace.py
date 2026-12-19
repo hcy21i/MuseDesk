@@ -1035,11 +1035,29 @@ class WorkspaceTests(unittest.TestCase):
         dwm_mock = Mock()
         dwm_mock.DwmSetWindowAttribute.side_effect = [1, 0]
         user32_mock = Mock()
+        user32_mock.GetForegroundWindow.return_value = 12345
         fake_windll = SimpleNamespace(dwmapi=dwm_mock, user32=user32_mock)
-        with patch("backend.window_theme.windll", fake_windll):
+        with (
+            patch("backend.window_theme.windll", fake_windll),
+            patch("backend.window_theme.sys.getwindowsversion", return_value=SimpleNamespace(build=19045)),
+        ):
             self.assertTrue(apply_native_dark_titlebar(12345, True))
         self.assertEqual([call.args[1] for call in dwm_mock.DwmSetWindowAttribute.call_args_list], [20, 19])
         user32_mock.SetWindowPos.assert_called_once()
+        self.assertEqual(user32_mock.SendMessageW.call_count, 2)
+
+        dwm_win11 = Mock()
+        dwm_win11.DwmSetWindowAttribute.return_value = 0
+        user32_win11 = Mock()
+        user32_win11.GetForegroundWindow.return_value = 12345
+        fake_win11 = SimpleNamespace(dwmapi=dwm_win11, user32=user32_win11)
+        with (
+            patch("backend.window_theme.windll", fake_win11),
+            patch("backend.window_theme.sys.getwindowsversion", return_value=SimpleNamespace(build=26100)),
+        ):
+            self.assertTrue(apply_native_dark_titlebar(12345, True))
+        self.assertEqual([call.args[1] for call in dwm_win11.DwmSetWindowAttribute.call_args_list], [20, 35, 34, 36])
+        user32_win11.SetWindowPos.assert_called_once()
 
     def test_desktop_and_web_icons_exist_and_decode(self):
         from PIL import Image
