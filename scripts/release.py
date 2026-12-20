@@ -41,7 +41,7 @@ elif sys.argv[1] == "verify":
         if not (app / "_internal/frontend/dist/index.html").is_file():
             sys.exit("Missing frontend assets")
     package.with_suffix(".zip.sha256").write_text(f"{digest}  {PACKAGE}\n", encoding="ascii")
-    (build / "release-notes.md").write_text(f"{notes}\n\nSHA-256 `{digest}`\n", encoding="utf-8")
+    (build / "release-notes.md").write_text(f"{notes}\n\nMuseDesk-Windows.zip SHA-256 `{digest}`\n", encoding="utf-8")
     print(tag, digest)
 else:
     sys.exit("Expected metadata or verify")

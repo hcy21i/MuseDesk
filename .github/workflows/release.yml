@@ -26,7 +26,9 @@ jobs:
         run: .venv/Scripts/python.exe -m unittest discover -s tests -v
       - name: Package and verify
         run: ./build-windows.ps1 -PackageOnly -Tag $env:GITHUB_REF_NAME
+      - name: Build offline installer
+        run: ./build-installer.ps1
       - name: Create draft release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create $env:GITHUB_REF_NAME --verify-tag --draft --title "Muse Desk $env:GITHUB_REF_NAME" --notes-file build/release-notes.md release/MuseDesk-Windows.zip release/MuseDesk-Windows.zip.sha256
+        run: gh release create $env:GITHUB_REF_NAME --verify-tag --draft --title "Muse Desk $env:GITHUB_REF_NAME" --notes-file build/release-notes.md release/MuseDesk-Windows.zip release/MuseDesk-Windows.zip.sha256 release/MuseDesk-Setup-x64.exe release/MuseDesk-Setup-x64.exe.sha256

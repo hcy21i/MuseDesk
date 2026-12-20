@@ -7,18 +7,18 @@
 在 Windows 上切换多个 Muse 账号，管理代理线路和查看剩余额度。
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D4?style=flat-square&logo=windows)](https://github.com/hcy21i/MuseDesk/releases/latest)
-[![Release](https://img.shields.io/badge/Release-v1.2.2-10B981?style=flat-square)](https://github.com/hcy21i/MuseDesk/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v1.2.4-10B981?style=flat-square)](https://github.com/hcy21i/MuseDesk/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square)](LICENSE)
 [![Stack](https://img.shields.io/badge/Stack-Python%203.12%20%7C%20React%2019%20%7C%20WebView2-1B4BE4?style=flat-square)](#项目结构)
 [![CI](https://github.com/hcy21i/MuseDesk/actions/workflows/ci.yml/badge.svg)](https://github.com/hcy21i/MuseDesk/actions/workflows/ci.yml)
 
-[下载 Windows 便携版](https://github.com/hcy21i/MuseDesk/releases/latest/download/MuseDesk-Windows.zip) · [更新日志](CHANGELOG.md) · [安全说明](SECURITY.md)
+[下载 Windows x64 安装版](https://github.com/hcy21i/MuseDesk/releases/latest/download/MuseDesk-Setup-x64.exe) · [便携版](https://github.com/hcy21i/MuseDesk/releases/latest/download/MuseDesk-Windows.zip) · [更新日志](CHANGELOG.md) · [安全说明](SECURITY.md)
 
 </div>
 
 ## 快速开始
 
-1. 在 Windows 10 或 11 上完整解压下载包，双击 `MuseDesk.exe`。请保留同目录的 `_internal` 文件夹。
+1. 在 Windows 10/11 x64 上运行 `MuseDesk-Setup-x64.exe`，选择安装目录。缺少 WebView2 时会自动离线安装。便携版请完整解压后运行 `MuseDesk.exe`。
 2. 在「账号工作台」添加账号。如需代理，先到「IP 与代理池」检测出口并绑定线路。
 3. 点击「打开 Muse」登录。按 Ctrl+1、Ctrl+2 切换账号，在「额度中心」查看剩余额度。
 
@@ -201,7 +201,9 @@ pnpm --dir frontend build
 .\.venv\Scripts\python.exe scripts/build_icons.py
 ```
 
-### 构建 Windows 便携包
+### 构建 Windows 便携包和安装程序
+
+生成便携包后，运行 `./build-installer.ps1` 生成 Windows x64 安装程序。首次构建会下载并验证微软 WebView2 离线安装程序。
 
 确保工作区中已关闭正在运行的便携版 `MuseDesk.exe` 及其浏览器子进程后运行：
 

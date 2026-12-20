@@ -11,7 +11,7 @@ import winerror
 from backend.account_views import AccountViews
 from backend.browser import serve_browser
 from backend.clash import verge_homes
-from backend import continuity, updates, window_layout
+from backend import continuity, updates, window_layout, startup
 from backend.store import ASSETS, DATA, FROZEN, ROOT, load, write_json
 from backend.desktop import register_launcher
 from backend.tray import start_tray
@@ -25,7 +25,7 @@ def main():
         return
     index = ASSETS / "frontend" / "dist" / "index.html"
     if not index.is_file():
-        windll.user32.MessageBoxW(0, "请先运行 pnpm --dir frontend build。", "Muse Desk", 0x10)
+        windll.user32.MessageBoxW(0, "请完整解压 ZIP，保留 _internal 文件夹。" if FROZEN else "请先运行 pnpm --dir frontend build。", "Muse Desk", 0x10)
         return
     def choose_previous(path):
         answer = windll.user32.MessageBoxW(
@@ -34,8 +34,14 @@ def main():
             raise SystemExit
         return answer == 6
 
+    startup.stage = "定位工作区"
     registry = Path(os.environ["LOCALAPPDATA"]) / "MuseDesk" / "workspace-location.json"
     data_dir = continuity.select_data(ROOT, registry, choose_previous) if FROZEN else DATA
+    if FROZEN:
+        startup.stage = "检查 WebView2"
+        startup.check_runtime(ASSETS)
+        startup.stage = "准备数据目录"
+        data_dir = startup.writable_workspace(data_dir, ROOT, registry)
     workspace_id = continuity.workspace_key(data_dir.parent)
     mutex = win32event.CreateMutex(None, False, f"Local\\MuseDesk-{workspace_id}")
     stop_launcher = None
@@ -45,9 +51,12 @@ def main():
         if win32api.GetLastError() == winerror.ERROR_ALREADY_EXISTS:
             windll.user32.MessageBoxW(0, "Muse Desk 已经打开，请从任务栏或系统托盘打开。", "Muse Desk", 0x40)
             return
+        startup.stage = "写入启动日志"
         continuity.start_log(data_dir)
+        startup.stage = "读取配置与创建备份"
         interrupted = continuity.begin_session(data_dir, updates.VERSION)
         if FROZEN and (data_dir / "workspace.json").is_file():
+            startup.stage = "记录工作区位置"
             write_json(registry, {"directory": str(data_dir)})
 
         def choose_backup(name):
@@ -98,6 +107,7 @@ def main():
             )
             return Path(paths[0]) if paths else None
 
+        startup.stage = "初始化工作台"
         workspace = Workspace(
             data_dir=data_dir,
             choose_destination=choose_skill_folder,
@@ -116,6 +126,7 @@ def main():
             saved_ui = {}  # Allow recovery from a damaged workspace in the desktop UI.
         initial_theme = saved_ui.get("theme") if saved_ui.get("theme") in {"system", "light", "dark"} else "system"
         initial_dark = resolve_dark_mode(initial_theme)
+        startup.stage = "创建桌面窗口"
         window = webview.create_window(
             "Muse Desk", index.as_uri(),
             width=1160, height=760, min_size=(850, 590),
@@ -156,12 +167,14 @@ def main():
             account_views.set_theme(initial_theme)
 
         ico_path = ASSETS / "assets" / "musedesk.ico"
+        startup.stage = "加载 WebView2 和 .NET"
         webview.start(
             init_tray,
             gui="edgechromium",
             private_mode=True,
             icon=str(ico_path) if ico_path.is_file() else None,
         )
+        startup.stage = "保存退出备份"
         if not workspace.pending_changes and window.events.loaded.is_set():
             continuity.end_session(data_dir, updates.VERSION)
     finally:
@@ -178,9 +191,7 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as error:
-        continuity.log.error("startup or shutdown failure type=%s", type(error).__name__)
         if "--browser-worker" in sys.argv:
             raise
-        message = str(error) if isinstance(error, ValueError) else "请检查数据目录权限、可用空间及 WebView2 环境。"
-        windll.user32.MessageBoxW(0, f"Muse Desk 运行失败。{message}", "Muse Desk", 0x10)
+        startup.report(error)
         sys.exit(1)
