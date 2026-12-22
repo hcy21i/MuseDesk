@@ -17,7 +17,7 @@ Muse Desk 是一款面向 Windows 本地的桌面工作台工具。本文件说�
 
 除用户在浏览器窗口内主动访问 `muse.ai` 及登录服务外，工作台本身仅在用户显式触发时执行以下外联请求：
 
-1. **代理/出口检测**：向 `api.ipify.org` 查询出口 IP，以及验证到 `muse.ai` 的 HTTPS 连通性。
+1. **代理/出口检测**：优先向 `api.ipify.org` 查询出口 IP，检测服务不可用时通过同一线路尝试 `checkip.amazonaws.com`。可单独验证到 `muse.ai` 的 HTTPS 连通性。新增 SOCKS5 线路默认自动模式。自动回退时或选择本机解析时，目标域名会发给本机 DNS 服务。选择仅由代理解析可禁止该回退。深度检测仅使用已保存的线路和上述固定目标，不登录账号。
 2. **Skill 社区发现与导入**：通过 `api.github.com`、`github.com` 与 `codeload.github.com`（严格 HTTPS + 域名白名单校验，见 `backend/github_skills.py`）检索公开仓库或下载公开技能文件。本地 Skill 写入均校验标识与规范路径，防止目录穿越与 Windows 保留设备名冲突（见 `backend/skills.py`）。
 
 ## 安全问题反馈

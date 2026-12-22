@@ -26,7 +26,7 @@ class AccountRuntime:
         if account is None:
             return None
         proxy = workspace["proxies"].get(account["proxyId"], {})
-        fields = ("scheme", "host", "port", "secret", "source", "revision", "unavailable")
+        fields = ("scheme", "host", "port", "secret", "localDns", "dnsMode", "source", "revision", "unavailable")
         clash = proxy.get("scheme") == "clash"
         return (account["browser"], account.get("language"), account["proxyId"],
                 workspace["browsers"].get(account["browser"]), tuple(proxy.get(key) for key in fields),

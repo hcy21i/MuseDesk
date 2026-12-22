@@ -7,7 +7,7 @@
 在 Windows 上切换多个 Muse 账号，管理代理线路和查看剩余额度。
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D4?style=flat-square&logo=windows)](https://github.com/hcy21i/MuseDesk/releases/latest)
-[![Release](https://img.shields.io/badge/Release-v1.2.4-10B981?style=flat-square)](https://github.com/hcy21i/MuseDesk/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v1.2.5-10B981?style=flat-square)](https://github.com/hcy21i/MuseDesk/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square)](LICENSE)
 [![Stack](https://img.shields.io/badge/Stack-Python%203.12%20%7C%20React%2019%20%7C%20WebView2-1B4BE4?style=flat-square)](#项目结构)
 [![CI](https://github.com/hcy21i/MuseDesk/actions/workflows/ci.yml/badge.svg)](https://github.com/hcy21i/MuseDesk/actions/workflows/ci.yml)
@@ -72,9 +72,13 @@
 手动添加代理时支持以下格式（若用户名或密码包含 `@`、`:`、空格等特殊字符，请在 URL 中使用百分号编码）：
 
 - `http://用户名:密码@主机:端口`
-- `socks5://用户名:密码@主机:端口`（按 `socks5h` 远端解析域名转发）
-- `主机:端口:用户名:密码`（按 HTTP 代理识别）
+- `socks5://用户名:密码@主机:端口`（新增时默认自动解析）
+- `主机:端口:用户名:密码`（默认 HTTP，SOCKS5 线路请在「无协议前缀时使用」中选择 SOCKS5）
 - `127.0.0.1:7890`（无认证本机 HTTP 代理）
+
+点「深度检测」查看每一步及失败原因。检测不改绑定或历史状态。点「测出口」和「测 Muse」可分别更新出口 IP 和官网 HTTPS 检测记录。
+
+新增 SOCKS5 线路默认先由代理解析，代理报告地址类型不支持、网络或主机不可达时改用本机 DNS，流量仍走同一代理。旧线路保持原设置，可在「编辑代理」中选择「自动」，地址留空即可保留凭据。如需避免本机查询目标域名，选择「仅由代理解析」。
 
 > 代理中继仅用于 Muse 的 HTTPS / WSS 流量；上游连接或认证失败时会返回 HTTP `502`。代理是否能长期保持同一个出口 IP 取决于代理服务商本身。
 

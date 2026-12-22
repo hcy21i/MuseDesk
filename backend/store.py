@@ -94,6 +94,8 @@ def validate_workspace(workspace):
             require(isinstance(item, dict) and item.get("id") == key and text(item.get("name")))
     normalize_clash(discard_legacy_cli_settings(workspace))
     for proxy in workspace["proxies"].values():
+        require(type(proxy.get("localDns", False)) is bool)
+        require(proxy.get("dnsMode", "remote") in ("remote", "local", "auto"))
         if proxy.get("scheme") == "clash":
             require(text(proxy.get("source")))
         else:
@@ -150,13 +152,15 @@ def normalize_clash(workspace):
     return workspace
 
 
-def proxy_endpoint(value):
+def proxy_endpoint(value, default_scheme="http"):
+    if default_scheme not in ("http", "socks5"):
+        raise ValueError("请选择 HTTP 或 SOCKS5。")
     value = value.strip()
     if "://" not in value and "[" not in value and value.count(":") == 3:
         host, port, username, password = value.split(":", 3)
-        endpoint = urlsplit(f"http://{host}:{port}")
+        endpoint = urlsplit(f"{default_scheme}://{host}:{port}")
     else:
-        endpoint = urlsplit(value if "://" in value else "http://" + value)
+        endpoint = urlsplit(value if "://" in value else default_scheme + "://" + value)
         username, password = unquote(endpoint.username or ""), unquote(endpoint.password or "")
 
     if endpoint.scheme not in {"http", "socks5", "socks5h"}:

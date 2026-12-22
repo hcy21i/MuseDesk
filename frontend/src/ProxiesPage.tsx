@@ -1,16 +1,33 @@
-import { useEffect } from 'react'
-import { ChevronRight, Check, Copy, Network, Pencil, Plus, Search, ShieldAlert, Trash2 } from 'lucide-react'
+import { useEffect, useState } from 'react'
+import { ChevronRight, X, Check, Copy, Network, Pencil, Plus, Search, ShieldAlert, Trash2 } from 'lucide-react'
 import { request } from './bridge'
 import type { Proxy, Snapshot } from './types'
-import { Empty } from './components'
+import { Empty, Modal } from './components'
 import { formatDate } from './format'
 import type { WorkspaceState } from './useWorkspace'
 import type { AccountModel } from './accountModel'
 import type { ProxyFilters } from './useProxyFilters'
 
+type Diagnostic = { label: string; state: 'ok' | 'fail' | 'skip' | 'warn'; detail: string }
+const verdict = { ok: '通过', fail: '失败', skip: '未执行', warn: '已回退' }
+
 type Props = { data: Snapshot; workspace: WorkspaceState; filters: ProxyFilters; model: AccountModel }
 
 export function ProxiesPage({ data, workspace, filters, model }: Props) {
+  const [report, setReport] = useState<{ id: string; rows?: Diagnostic[]; error?: string }>()
+  async function diagnose(id: string) {
+    const pending = { id }
+    setReport(pending)
+    workspace.setBusy('diagnoseProxy')
+    try {
+      const rows = await request<Diagnostic[]>('diagnoseProxy', { id })
+      setReport(current => current === pending ? { id, rows } : current)
+    } catch (error) {
+      setReport(current => current === pending ? { id, error: (error as Error).message } : current)
+    } finally {
+      workspace.setBusy('')
+    }
+  }
   const { proxySearch, setProxySearch, sourceFilter, setSourceFilter, clashFilter, setClashFilter,
           clashExclude, setClashExclude, clashExpanded, setClashExpanded, groupExits, setGroupExits,
           expandedExits, setExpandedExits, setBinding, proxyFilter, setProxyFilter, profile, setProfile,
@@ -82,6 +99,25 @@ export function ProxiesPage({ data, workspace, filters, model }: Props) {
   const importFilters = { filter: clashFilter, exclude: clashExclude }
 
   return <>
+    {report && <Modal wide onClose={() => setReport(undefined)}>
+      <header className="modal-heading"><h2 id="dialog-title">代理深度检测</h2>
+        <button type="button" className="icon-button" aria-label="关闭检测" onClick={() => setReport(undefined)}><X size={18} /></button>
+      </header>
+      <div className="modal-body" aria-live="polite">
+        <p className="hint">{proxyById.get(report.id)?.name} · 仅诊断，不修改绑定或历史检测结果。</p>
+        {report.error ? <p role="alert">{report.error}</p> : report.rows ? report.rows.map(row =>
+          <div className="diagnostic-row" key={row.label}>
+            <span className={'pill ' + ({ ok: 'online', fail: 'danger', warn: 'warn', skip: 'muted' })[row.state]}>
+              {row.state === 'skip' && row.detail !== '未执行' ? '说明' : verdict[row.state]}
+            </span>
+            <div><strong>{row.label}</strong><div className="hint">{row.detail}</div></div>
+          </div>) : <p role="status">正在检测代理连接、Muse HTTPS 和出口 IP…</p>}
+      </div>
+      <footer className="modal-footer">
+        <button className="button" onClick={() => setReport(undefined)}>关闭</button>
+        <button className="button primary" disabled={!!busy} onClick={() => void diagnose(report.id)}>重新检测</button>
+      </footer>
+    </Modal>}
     {!!proxies.length && <section className="pool-metrics" aria-label="代理池概览">
       {([
         ['available', '可分配出口', exitTotal(proxies.filter(assignable)), allowSharedExit ? '允许多个账号共用' : '已排除占用的出口'],
@@ -166,9 +202,9 @@ export function ProxiesPage({ data, workspace, filters, model }: Props) {
 
             ['duplicate', '共用线路'],
 
-            ['failed', '检测失败'],
+            ['failed', '出口失败'],
             ['unbound', '未绑定'],
-            ['healthy', '已连通'],
+            ['healthy', '出口可用'],
           ] as const).map(([key, label]) => (
             <button key={key} type="button"
               className={proxyFilter === key ? 'filter-pill active' : 'filter-pill'}
@@ -240,7 +276,7 @@ export function ProxiesPage({ data, workspace, filters, model }: Props) {
                 {proxy.scheme === 'clash'
                   ? <span className="pill accent">{proxy.sourceLabel || 'Clash 节点'}</span>
                   : <>
-                    <span className="pill muted">{proxy.scheme === 'socks5h' ? 'SOCKS5' : proxy.scheme.toUpperCase()}</span>
+                    <span className="pill muted">{proxy.scheme === 'socks5h' ? (proxy.dnsMode === 'auto' ? 'SOCKS5 · 自动' : proxy.localDns || proxy.dnsMode === 'local' ? 'SOCKS5 · 本机 DNS' : 'SOCKS5') : proxy.scheme.toUpperCase()}</span>
                     <span className="mono">{`${proxy.host?.includes(':') ? '[' + proxy.host + ']' : proxy.host}:${proxy.port}`}</span>
                   </>}
                 {proxy.unavailable && <span className="pill danger">YAML 中缺失</span>}
@@ -268,10 +304,16 @@ export function ProxiesPage({ data, workspace, filters, model }: Props) {
               {proxy.latencyMs != null && !proxy.exitError && !proxy.unavailable &&
                 <span className={`pill ${proxy.latencyMs < 250 ? 'online' : proxy.latencyMs < 650 ? 'warn' : 'danger'}`}
                   title="通过此节点请求出口检测服务的 HTTPS 耗时">{proxy.latencyMs} ms</span>}
+              {proxy.museCheck?.error && <small className="check-failed">Muse · {proxy.museCheck.error}</small>}
               {proxy.exitError && <small className="check-failed">{proxy.exitError}</small>}
             </div>
             <div className="pool-actions">
-              <button className="button sm" disabled={!!busy || proxy.unavailable} onClick={() => void act('checkProxy', { id: proxy.id }, '已更新出口 IP。')}>检测</button>
+              <button className="button sm" disabled={!!busy || proxy.unavailable} onClick={() => void act('checkProxy', { id: proxy.id }, '已更新出口 IP。')}>测出口</button>
+              <button className="button sm" type="button" disabled={!!busy || proxy.unavailable}
+                title="通过此代理验证 Muse 的 HTTPS 连接，不登录账号"
+                onClick={() => void act('checkMuse', { id: proxy.id }, '')}>测 Muse</button>
+              <button className="button sm" type="button" disabled={!!busy || proxy.unavailable}
+                onClick={() => void diagnose(proxy.id)}>深度检测</button>
               <button className="button sm" type="button" disabled={!!busy || !ready(proxy)}
                 title={!ready(proxy) ? '请先检查节点状态' : '查看可绑定的账号'}
                 onClick={() => setBinding(proxy)}>绑定账号</button>

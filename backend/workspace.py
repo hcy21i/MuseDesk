@@ -14,7 +14,7 @@ from backend import updates, management, continuity, dashboard, window_layout
 from backend.backup import backup_name, export_settings, read_settings
 from backend.browser import EXECUTABLES, MUSE_URL, browser_paths, close_windows, running, runtime_path, start_worker, window_handles
 from backend.clash import verge_profiles
-from backend.proxy import SOCKS_ERRORS, SocksFailure, check_exit_port, check_https_port, proxy_port
+from backend.proxy import ExitCheckError, SOCKS_ERRORS, SocksFailure, check_exit_port, check_https_port, proxy_port
 from backend.github_skills import update_bundle, find_community_repos, import_github_skills, open_community_source, read_community_skill
 from backend.account_runtime import AccountRuntime, utc_now
 from backend.account_service import AccountService, ExitChanged, normalized_ip
@@ -188,6 +188,7 @@ class Workspace:
             "deleteAccount": self._delete_account, "openAccount": self._open_account,
             "closeAccount": self._close_account, "saveProxy": self.proxies.save_proxy,
             "deleteProxy": self.proxies.delete_proxy, "checkProxy": self.proxies.check_proxy,
+            "checkMuse": self.proxies.check_muse, "diagnoseProxy": self.proxies.diagnose_proxy,
             "saveBrowsers": self._save_browsers, "saveAccountReview": self.quotas.save_review,
             "exportBackup": self._export_backup, "restoreBackup": self._restore_backup,
             "hideToTray": self._hide_to_tray,
@@ -240,7 +241,7 @@ class Workspace:
                 open_community_source((payload or {})["url"])
                 return {"ok": True, "data": ""}
             method = methods[command]
-            if command in {"scheduleQuota", "refreshQuota", "refreshAllQuotas", "checkProxy", "checkAllProxies",
+            if command in {"scheduleQuota", "refreshQuota", "refreshAllQuotas", "checkProxy", "checkMuse", "diagnoseProxy", "checkAllProxies",
                            "snapshot", "runtimeState", "storage", "resources", "outboundNetwork", "listClashProfiles", "browseBrowser",
                            "copyWorkspace", "restoreBackup", "recoverSettings", "exportBackup", "localBackup",
                            "exportContext", "openAccount", "closeAccount", "deleteAccount", "library",
@@ -484,6 +485,8 @@ class Workspace:
             observed = normalized_ip(check_exit_port(port))
         except SocksFailure as error:
             raise ValueError(SOCKS_ERRORS[str(error)]) from None
+        except ExitCheckError as error:
+            raise ValueError(f"{error}。已暂停开号。") from None
         except (OSError, HTTPException):
             observed = None
         if cancel is not None and cancel.is_set():

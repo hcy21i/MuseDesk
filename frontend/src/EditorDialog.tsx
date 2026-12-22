@@ -169,7 +169,19 @@ export function EditorDialog({ data, editor, workspace, model, groups }: Props) 
         <label className="field">代理名称<input name="name" required maxLength={48} defaultValue={editor.proxy?.name} placeholder="例如 公司网络" autoFocus /></label>
         <label className="field">代理地址<input name="endpoint" required={!editor.proxy} type="password" autoComplete="off"
           placeholder={editor.proxy ? '留空保留现有地址及凭据' : 'socks5://用户名:密码@主机:端口'} /></label>
-        <p className="hint">HTTP 和 SOCKS5 支持 URL 格式，也可以填写本机地址如 127.0.0.1:7890。凭据仅保存在本机。</p>
+        <label className="field">无协议前缀时使用
+          <select name="defaultScheme" defaultValue={editor.proxy?.scheme === 'socks5h' ? 'socks5' : 'http'}>
+            <option value="http">HTTP</option><option value="socks5">SOCKS5</option>
+          </select>
+        </label>
+        <p className="hint">支持 主机:端口:用户名:密码。地址带协议时以地址为准，留空不会更改原协议。</p>
+        <label className="field">SOCKS5 域名解析
+          <select name="dnsMode" defaultValue={editor.proxy?.dnsMode ?? (editor.proxy?.localDns ? 'local' : editor.proxy ? 'remote' : 'auto')}>
+            <option value="auto">自动（优先代理，地址不兼容时改用本机）</option>
+            <option value="remote">仅由代理解析</option><option value="local">由本机解析</option>
+          </select>
+        </label>
+        <p className="hint">仅 SOCKS5 生效。自动回退或本机解析时，目标域名会发给本地 DNS，连接仍走代理。</p>
       </>}
       {editor.type === 'remove' && (() => {
         const targetAccount = editor.entity === 'Account' ? accounts.find(item => item.id === editor.id) : undefined

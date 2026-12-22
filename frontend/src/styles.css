@@ -686,3 +686,7 @@ dialog .notice { margin: 12px 0 0; }
 }
 .inbox-popover-body { overflow: auto; }
 .inbox-popover-body .desk-card { border: 0; border-radius: 0; box-shadow: none; margin: 0; padding: 14px 16px; background: transparent; gap: 12px; }
+
+.diagnostic-row { display: flex; align-items: flex-start; gap: 12px; padding: 10px 0; border-top: 1px solid var(--border); }
+.diagnostic-row .hint { margin: 3px 0 0; overflow-wrap: anywhere; }
+.proxy-row .pool-actions { display: grid; grid-template-columns: repeat(2, auto); }

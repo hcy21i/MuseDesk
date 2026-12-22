@@ -4,11 +4,14 @@ from copy import deepcopy
 from http.client import HTTPException
 from pathlib import Path
 from ssl import SSLError
+from urllib.parse import urlsplit
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from backend.account_runtime import utc_now
 from backend.clash import CORE_NAMES, clash_source_key, detect_core, node_revision, read_configuration, verge_profiles
-from backend.proxy import SOCKS_ERRORS, SocksFailure, check_exit
+from backend.browser import MUSE_URL
+from backend.proxy import ExitCheckError, SOCKS_ERRORS, SocksFailure, check_exit, check_https_port, dns_mode, proxy_port
+from backend.proxy_diagnostics import diagnose
 from backend.snapshot import SnapshotUpdate
 from backend.store import load, proxy_endpoint, seal
 
@@ -213,18 +216,32 @@ class ProxyService:
         name, endpoint = payload["name"].strip(), payload.get("endpoint", "").strip()
         if not name or len(name) > 48:
             raise ValueError("请填写代理名称，最多 48 字。")
-        if endpoint:
+        mode = payload.get("dnsMode", dns_mode(previous) if previous else "auto")
+        if "localDns" in payload:
+            if type(payload["localDns"]) is not bool:
+                raise ValueError("请选择 DNS 解析方式。")
+            mode = "local" if payload["localDns"] else "remote"
+        if mode not in ("local", "remote", "auto"):
+            raise ValueError("请选择 DNS 解析方式。")
+        dns_changed = previous and previous["scheme"] == "socks5h" and mode != dns_mode(previous)
+        if endpoint or dns_changed:
             if any(
                 account["proxyId"] == proxy_id and self.account_active(account["id"])
                 for account in workspace["accounts"].values()
             ):
                 raise ValueError("请先关闭使用此代理的浏览器窗口。")
-            fields, credentials = proxy_endpoint(endpoint)
+        if endpoint:
+            fields, credentials = proxy_endpoint(endpoint, payload.get("defaultScheme", "http"))
             record = {**fields, "secret": seal(credentials), "exitIp": None, "checkedAt": None}
+        elif dns_changed:
+            record = {key: previous[key] for key in ("host", "port", "scheme", "secret")}
+            record.update(exitIp=None, checkedAt=None)
         elif previous:
             record = previous
         else:
             raise ValueError("请填写代理地址。")
+        if record["scheme"] == "socks5h" and (endpoint or dns_changed):
+            record["dnsMode"] = mode
         workspace["proxies"][proxy_id] = {**record, "id": proxy_id, "name": name}
         self.runtime.save(workspace)
         return SnapshotUpdate()
@@ -290,6 +307,52 @@ class ProxyService:
         self.runtime.save(workspace)
         return SnapshotUpdate(notice=notice)
 
+    def diagnose_proxy(self, payload):
+        identifier = payload["id"]
+        with self.lock:
+            data = load(self.data_dir)
+            proxy = data["proxies"][identifier]
+            clash = data.get("clash")
+            if proxy.get("unavailable"):
+                raise ValueError("此节点已不可用。")
+        rows = diagnose(proxy, clash)
+        with self.lock:
+            latest = load(self.data_dir)
+            if latest["proxies"].get(identifier) != proxy or (
+                proxy["scheme"] == "clash" and latest.get("clash") != clash
+            ):
+                raise ValueError("检测期间线路已变更，请重新检测。")
+        return rows
+
+    def check_muse(self, payload):
+        identifier = payload["id"]
+        with self.lock:
+            workspace = load(self.data_dir)
+            proxy = workspace["proxies"][identifier]
+            clash = workspace.get("clash")
+            if proxy.get("unavailable"):
+                raise ValueError("此节点已不可用。")
+        error = None
+        try:
+            with proxy_port(proxy, clash) as port:
+                check_https_port(port, urlsplit(MUSE_URL).hostname)
+        except SocksFailure as exc:
+            error = SOCKS_ERRORS[str(exc)]
+        except SSLError:
+            error = "Muse TLS 握手或证书验证失败。"
+        except TimeoutError:
+            error = "连接 Muse 超时。"
+        except (OSError, HTTPException):
+            error = "无法通过此代理建立到 Muse 的 HTTPS 连接。"
+        with self.lock:
+            latest = load(self.data_dir)
+            current = latest["proxies"].get(identifier)
+            if current != proxy or (proxy["scheme"] == "clash" and latest.get("clash") != clash):
+                return SnapshotUpdate(notice="检测期间代理配置已变更，请重新检测。")
+            current["museCheck"] = {"ok": not error, "at": utc_now(), "error": error}
+            self.runtime.save(latest)
+        return SnapshotUpdate(notice=error or "已通过此代理建立 Muse HTTPS 连接。")
+
     def check_proxy(self, payload):
         return self.check_proxies(payload["id"])
 
@@ -311,7 +374,7 @@ class ProxyService:
                 return ip, latency, None
             except SocksFailure as error:
                 return None, None, SOCKS_ERRORS[str(error)]
-            except ValueError as error:
+            except (ValueError, ExitCheckError) as error:
                 return None, None, str(error)
             except TimeoutError:
                 return None, None, "连接或读取超时。"

@@ -42,7 +42,7 @@ export type Account = {
 export type Proxy = {
   id: string; name: string; scheme: string; host?: string; port?: number; authenticated: boolean;
   assignedTo: string | null; assignedCount?: number; exitIp: string | null; checkedAt: string | null;
-  museCheck?: { ok: boolean; at: string }; unavailable?: boolean; exitError?: string;
+  dnsMode?: 'local' | 'remote' | 'auto'; localDns?: boolean; museCheck?: { ok: boolean; at: string; error?: string | null }; unavailable?: boolean; exitError?: string;
   source?: string; sourceLabel?: string; latencyMs?: number
 }
 export type ClashSource = { path: string; label: string; filter: string; exclude: string; count: number }
